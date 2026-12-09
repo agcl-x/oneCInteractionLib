@@ -979,11 +979,13 @@ class OrdersManager:
             log_sys(f"print_delivery_note_pdf: Exception during delivery note generation for '{order_identifier}': {e}", 1)
             return None
 
-    def create_or_post_realization(self, order_identifier: str) -> dict:
+    def create_or_post_realization(self, order_identifier: str, post_existing_draft: bool = True) -> dict:
         """
         Finds or creates a РеализацияТоваровУслуг based on ЗаказПокупателя.
         Attempts to post it (DocumentWriteMode.Posting).
         If posting fails (e.g. stock/party deficiency), falls back to saving as draft (DocumentWriteMode.Write).
+        post_existing_draft=False: an already existing unposted realization is returned as is (not posted),
+        so a draft a 1C user is still editing is not posted behind their back.
         Returns dict with status and details.
         """
         if not self.c_v8:
@@ -1045,6 +1047,18 @@ class OrdersManager:
                         "is_posted": True,
                         "already_existed": True,
                         "warning": None
+                    }
+
+                if not post_existing_draft:
+                    warn = f"У 1С є непроведена реалізація №{realize_num}: проведіть її в 1С"
+                    log_sys(f"create_or_post_realization: existing draft #{realize_num} left unposted by request")
+                    return {
+                        "success": True,
+                        "realization_number": realize_num,
+                        "realization_uuid": realize_uuid,
+                        "is_posted": False,
+                        "already_existed": True,
+                        "warning": warn
                     }
 
                 # If exists but not posted, try posting
@@ -1129,6 +1143,131 @@ class OrdersManager:
 
         except Exception as e:
             log_sys(f"create_or_post_realization: Unexpected error: {e}", 1)
+            return {"success": False, "error": str(e)}
+
+    def create_or_post_invoice(self, order_identifier: str) -> dict:
+        """
+        Finds or creates a СчетНаОплатуПокупателю based on ЗаказПокупателя.
+        Attempts to post it (DocumentWriteMode.Posting).
+        If posting fails, falls back to saving (DocumentWriteMode.Write).
+        Returns dict with status and details.
+        """
+        if not self.c_v8:
+            return {"success": False, "error": "No connection to 1C"}
+
+        c_orderRef = self._find_order_ref(order_identifier)
+        if not c_orderRef or c_orderRef.IsEmpty():
+            log_sys(f"create_or_post_invoice: Order '{order_identifier}' not found in 1C.", 1)
+            return {"success": False, "error": f"Order '{order_identifier}' not found in 1C"}
+
+        c_invoiceRef = None
+        # 1. Check if invoice already exists
+        try:
+            query = self.c_v8.NewObject("Query")
+            query.Text = """
+                SELECT TOP 1 Ссылка AS Ref
+                FROM Документ.СчетНаОплатуПокупателю
+                WHERE (Сделка = &OrderRef OR ДокументОснование = &OrderRef)
+                  AND ПометкаУдаления = ЛОЖЬ
+                ORDER BY Дата DESC
+            """
+            query.SetParameter("OrderRef", c_orderRef)
+            res = query.Execute()
+            if not res.IsEmpty():
+                sel = res.Select()
+                sel.Next()
+                c_invoiceRef = sel.Ref
+        except Exception as q_err:
+            log_sys(f"create_or_post_invoice: Query existing invoice failed: {q_err}", 1)
+
+        if not c_invoiceRef or c_invoiceRef.IsEmpty():
+            try:
+                sub_docs = self.c_v8.КритерииОтбора.СвязанныеДокументы.Найти(c_orderRef)
+                for i in range(sub_docs.Count()):
+                    doc = sub_docs.Get(i)
+                    if "СчетНаОплатуПокупателю" in str(doc.Metadata().Name) and not doc.ПометкаУдаления:
+                        c_invoiceRef = doc
+                        break
+            except Exception:
+                pass
+
+        if c_invoiceRef and not c_invoiceRef.IsEmpty():
+            # Invoice already exists
+            try:
+                c_invObj = c_invoiceRef.GetObject()
+                inv_num = str(c_invObj.Номер)
+                inv_uuid = ""
+                try:
+                    inv_uuid = str(self.c_v8.String(c_invoiceRef.UUID())).lower()
+                except Exception:
+                    pass
+
+                log_sys(f"create_or_post_invoice: Invoice #{inv_num} already exists for order '{order_identifier}'")
+                return {
+                    "success": True,
+                    "invoice_number": inv_num,
+                    "invoice_uuid": inv_uuid,
+                    "is_posted": bool(getattr(c_invObj, "Проведен", False)),
+                    "already_existed": True
+                }
+            except Exception as e:
+                log_sys(f"create_or_post_invoice: Error handling existing invoice: {e}", 1)
+                return {"success": False, "error": str(e)}
+
+        # 2. Create new СчетНаОплатуПокупателю based on ЗаказПокупателя
+        try:
+            log_sys(f"create_or_post_invoice: Creating new СчетНаОплатуПокупателю for order '{order_identifier}'...")
+            c_invObj = self.c_v8.Documents.СчетНаОплатуПокупателю.CreateDocument()
+            c_invObj.Заполнить(c_orderRef)
+
+            try:
+                c_invObj.Дата = c_orderRef.Дата
+            except Exception:
+                pass
+
+            try:
+                c_invObj.Сделка = c_orderRef
+            except Exception:
+                pass
+            try:
+                c_invObj.ДокументОснование = c_orderRef
+            except Exception:
+                pass
+
+            is_posted = False
+            warning = None
+
+            # Attempt posting first
+            try:
+                c_invObj.Write(self.c_v8.DocumentWriteMode.Posting)
+                is_posted = True
+                log_sys(f"create_or_post_invoice: Successfully created and posted invoice #{c_invObj.Номер}")
+            except Exception as post_err:
+                warning = f"Рахунок збережено як чорновик (без проведення): {post_err}"
+                log_sys(f"create_or_post_invoice: Posting invoice failed ({post_err}). Writing as unposted...", 1)
+                try:
+                    c_invObj.Write(self.c_v8.DocumentWriteMode.Write)
+                except Exception as write_err:
+                    log_sys(f"create_or_post_invoice: Write failed: {write_err}", 1)
+                    return {"success": False, "error": f"Помилка запису рахунку в 1С: {write_err}"}
+
+            inv_num = str(c_invObj.Номер)
+            inv_uuid = ""
+            try:
+                inv_uuid = str(self.c_v8.String(c_invObj.Ссылка.UUID())).lower()
+            except Exception:
+                pass
+
+            return {
+                "success": True,
+                "invoice_number": inv_num,
+                "invoice_uuid": inv_uuid,
+                "is_posted": is_posted,
+                "already_existed": False,
+                "warning": warning
+            }
+        except Exception as e:
+            log_sys(f"create_or_post_invoice: Unexpected error: {e}", 1)
             return {"success": False, "error": str(e)}
 
     def print_order_pdf(self, order_identifier: str) -> Optional[bytes]:
