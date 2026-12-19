@@ -1,3 +1,6 @@
+import re
+from ._com import clamp_limit
+from .errors import ValidationError
 from .log import log_sys
 from . import structures
 
@@ -286,3 +289,32 @@ class CustomersManager:
                 log_sys("Default contract successfully created and assigned.")
         except Exception as e:
             log_sys(f"Failed to ensure default contract: {e}", 1)
+
+    def search(self, s_queryIn: str, n_limitIn: int = 20) -> list:
+        """Finds counterparties by name, code, ЄДРПОУ/ІПН or phone. Read only.
+        Returns [{code, name, edrpou, inn, comment, uuid}]. The phone is kept by create() inside Комментарий
+        ('Phone: ...'), so phone queries (>= 7 digits) also scan comments that contain 'Phone:' (up to 2000 rows)."""
+        s_q = (s_queryIn or "").strip()
+        if not s_q:
+            raise ValidationError("Порожній пошуковий запит.")
+        n_limit = clamp_limit(n_limitIn, 20)
+        s_like = "%" + re.sub(r"[%_\[\]~]", " ", s_q) + "%"
+        s_cols = ("Код AS Code, Наименование AS Name, КодПоЕДРПОУ AS Edrpou, ИНН AS Inn, "
+                  "Комментарий AS Comment, Ссылка AS uuidRef")
+        l_rows = self.c_connection.query_rows(
+            f"SELECT TOP {n_limit} {s_cols} FROM Справочник.Контрагенты WHERE ЭтоГруппа = ЛОЖЬ AND ПометкаУдаления = ЛОЖЬ AND ("
+            f'Наименование ПОДОБНО &Q СПЕЦСИМВОЛ "~" ИЛИ Код = &Raw ИЛИ КодПоЕДРПОУ = &Raw ИЛИ ИНН = &Raw '
+            f'ИЛИ Комментарий ПОДОБНО &Q СПЕЦСИМВОЛ "~") ORDER BY Наименование',
+            {"Q": s_like, "Raw": s_q}, n_limit)
+        s_digits = re.sub(r"\D", "", s_q)
+        if len(s_digits) >= 7 and len(l_rows) < n_limit:
+            l_seen = {r["uuidRef"] for r in l_rows}
+            for r in self.c_connection.query_rows(
+                    f'SELECT TOP 2000 {s_cols} FROM Справочник.Контрагенты WHERE ЭтоГруппа = ЛОЖЬ AND ПометкаУдаления = ЛОЖЬ '
+                    f'AND Комментарий ПОДОБНО "%Phone:%"', None, 2000):
+                if r["uuidRef"] not in l_seen and s_digits[-9:] in re.sub(r"\D", "", r["Comment"] or ""):
+                    l_rows.append(r)
+                    if len(l_rows) >= n_limit:
+                        break
+        return [{"code": r["Code"], "name": r["Name"], "edrpou": r["Edrpou"], "inn": r["Inn"],
+                 "comment": r["Comment"], "uuid": r["uuidRef"]} for r in l_rows]

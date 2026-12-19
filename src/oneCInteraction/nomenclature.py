@@ -4,6 +4,7 @@ import hashlib
 from datetime import datetime, timezone
 from .log import log_sys
 from . import structures
+from .nomenclature_write import NomenclatureWriteMixin
 
 def _parse_1c_date(dt_val) -> datetime | None:
     if not dt_val:
@@ -78,7 +79,7 @@ def sort_product_images(l_images: list) -> list:
 
     return ([main_img] if main_img else []) + remaining
 
-class NomenclatureManager:
+class NomenclatureManager(NomenclatureWriteMixin):
     def __init__(self, c_connectionIn):
         self.c_connection = c_connectionIn
 

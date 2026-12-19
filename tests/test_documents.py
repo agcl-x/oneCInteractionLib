@@ -1,0 +1,201 @@
+import unittest
+from unittest.mock import MagicMock
+
+from _fakes import make_conn, FakeRef
+from oneCInteraction import (Customer, Order, OrderItem, OneCError, ReadOnlyError, NotFoundError, ValidationError)
+
+ITEMS = [{"article": "A-1", "quantity": 2, "price": 100.0}]
+
+
+def mref(s_name="r", b_empty=False):
+    r = MagicMock()
+    r.IsEmpty.return_value = b_empty
+    r.UUID.return_value = "22222222-2222-2222-2222-222222222222"
+    r.__str__ = lambda self: s_name
+    return r
+
+
+def conn(l_rows=None, **kw):
+    """Connection whose catalogs/products all resolve; stock query returns `l_rows`."""
+    c = make_conn(l_rows, **kw)
+    c.s_organisation_code = "org"
+    c.c_v8.found("Контрагенты", "Склады", "Организации", "Валюты", "Номенклатура")
+    c.c_v8.Catalogs.Контрагенты.FindByCode.return_value.ОсновнойДоговорКонтрагента.IsEmpty.return_value = False
+    c.documents.c_connection.first_ref = lambda t, p=None: mref("nom")  # every product exists
+    return c
+
+
+class GoodsDocumentsTestCase(unittest.TestCase):
+    def test_read_only_before_any_1c_call(self):
+        c = make_conn()
+        for fn in (lambda: c.documents.create_realization("1", "1", ITEMS), lambda: c.documents.create_receipt("1", "1", ITEMS),
+                   lambda: c.documents.create_invoice("1", "1", ITEMS), lambda: c.documents.create_return("u"),
+                   lambda: c.documents.post("u"), lambda: c.documents.unpost("u"),
+                   lambda: c.documents.create_sales_order(Order())):
+            with self.assertRaises(ReadOnlyError):
+                fn()
+        self.assertEqual(c.c_v8.l_queries, [])
+
+    def test_dry_run_writes_nothing_and_reports(self):
+        c = conn([{"Qty": 1.0, "Price": 100.0}])
+        r = c.documents.create_realization("1", "1", ITEMS, b_dryRunIn=True)
+        self.assertTrue(r.b_dry_run and r.b_ok)
+        self.assertEqual(r.d_fields["total"], 200.0)
+        self.assertIn("на складі 1.0, потрібно 2.0", r.l_warnings[0])  # low stock is only a warning
+        c.c_v8.Documents.РеализацияТоваровУслуг.CreateDocument.assert_not_called()
+
+    def test_validation_collects_all_errors(self):
+        c = conn([{"Qty": 5.0}])
+        bad = [{"article": "A", "quantity": 0, "price": 1}, {"article": "B", "quantity": 1, "price": -5}, {"quantity": 1}]
+        r = c.documents.create_realization("1", "1", bad, b_dryRunIn=True)
+        self.assertEqual(len(r.l_errors), 3)
+        with self.assertRaises(ValidationError):
+            conn(read_only=False).documents.create_realization("1", "1", bad)
+
+    def test_unknown_customer_and_missing_contract(self):
+        c = conn([{"Qty": 9}], read_only=False)
+        c.c_v8.Catalogs.Контрагенты.FindByCode.return_value = FakeRef(b_empty=True)
+        r = c.documents.create_realization("x", "1", ITEMS, b_dryRunIn=True)
+        self.assertIn("не знайдено", r.l_errors[0])
+        d = conn([{"Qty": 9}])
+        d.c_v8.Catalogs.Контрагенты.FindByCode.return_value.ОсновнойДоговорКонтрагента.IsEmpty.return_value = True
+        r = d.documents.create_receipt("1", "1", ITEMS, b_dryRunIn=True)
+        self.assertIn("немає основного договору", r.l_errors[0])  # supplier contract is never invented
+
+    def test_realization_real_saves_unposted_by_default(self):
+        c = conn([{"Qty": 9.0, "Price": 100.0}], read_only=False)
+        r = c.documents.create_realization("1", "1", ITEMS)
+        doc = c.c_v8.Documents.РеализацияТоваровУслуг.CreateDocument.return_value
+        doc.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Write)
+        self.assertFalse(r.b_posted)
+        self.assertEqual(doc.Товары.Add.call_count, 1)
+
+    def test_realization_post_falls_back_to_save(self):
+        c = conn([{"Qty": 9.0}], read_only=False)
+        doc = c.c_v8.Documents.РеализацияТоваровУслуг.CreateDocument.return_value
+        doc.Write.side_effect = [Exception("нема партій"), None]
+        r = c.documents.create_realization("1", "1", ITEMS, b_postIn=True)
+        self.assertFalse(r.b_posted)
+        self.assertIn("без проведення", r.l_warnings[-1])
+
+    def test_realization_from_order_uses_compatible_param(self):
+        c = conn(read_only=False)
+        c.orders._find_order_ref = lambda x: mref()
+        c.orders.create_or_post_realization = MagicMock(return_value={
+            "success": True, "realization_number": "5", "realization_uuid": "u", "is_posted": False, "already_existed": False})
+        r = c.documents.create_realization(s_orderCodeIn="77")
+        c.orders.create_or_post_realization.assert_called_once_with("77", post_existing_draft=False, b_postIn=False)
+        self.assertEqual(r.s_number, "5")
+        c.orders._find_order_ref = lambda x: None
+        with self.assertRaises(ValidationError):
+            c.documents.create_realization(s_orderCodeIn="0")
+
+    def test_receipt_requires_price_and_no_discount(self):
+        c = conn([{"Qty": 1}])
+        r = c.documents.create_receipt("1", "1", [{"article": "A", "quantity": 1}], b_dryRunIn=True)
+        self.assertIn("ціну не вказано", r.l_errors[0])
+        r = c.documents.create_receipt("1", "1", [{"article": "A", "quantity": 1, "price": 5, "discount": 10}], b_dryRunIn=True)
+        self.assertIn("знижка", r.l_errors[0])
+        d = conn([{"Qty": 1}], read_only=False)
+        d.documents.create_receipt("1", "1", [{"article": "A", "quantity": 1, "price": 5}], s_incomingNumberIn="123")
+        doc = d.c_v8.Documents.ПоступлениеТоваровУслуг.CreateDocument.return_value
+        self.assertEqual(doc.НомерВходящегоДокумента, "123")
+        doc.Write.assert_called_once()
+
+    def test_invoice_real(self):
+        c = conn([{"Qty": 9.0, "Price": 7.0}], read_only=False)
+        c.c_v8.Catalogs.Контрагенты.FindByCode.return_value.ОсновнойДоговорКонтрагента.ТипЦен.IsEmpty.return_value = False
+        c.documents.create_invoice("1", "1", [{"article": "A", "quantity": 1}])  # price from the price type
+        c.c_v8.Documents.СчетНаОплатуПокупателю.CreateDocument.return_value.Write.assert_called_once()
+
+
+class OrderReturnPostPrintTestCase(unittest.TestCase):
+    def order(self, code="000001"):
+        return Order(Customer("1", s_customerCodeIn=code), [OrderItem("00010", n_productCountIn=2)])
+
+    def test_sales_order_dry_run_and_push(self):
+        c = conn(read_only=False)
+        c.s_warehouse_code = "w"
+        r = c.documents.create_sales_order(self.order(), b_dryRunIn=True)
+        self.assertTrue(r.b_ok)
+        c.orders.push = MagicMock(return_value="42")
+        o = self.order()
+        self.assertEqual(c.documents.create_sales_order(o).s_number, "42")
+        c.orders.push.assert_called_once_with(o, b_postIn=False)
+        c.orders.push = MagicMock(return_value="")
+        with self.assertRaises(OneCError):
+            c.documents.create_sales_order(self.order())
+
+    def test_sales_order_validation(self):
+        c = conn(read_only=False)  # no warehouse code
+        r = c.documents.create_sales_order(Order(Customer("1", s_customerCodeIn="1"), []), b_dryRunIn=True)
+        self.assertEqual(len(r.l_errors), 2)
+
+    def test_legacy_push_default_still_posts(self):
+        import inspect
+        from oneCInteraction.orders import OrdersManager
+        self.assertTrue(inspect.signature(OrdersManager.push).parameters["b_postIn"].default)
+        self.assertTrue(inspect.signature(OrdersManager.create_or_post_realization).parameters["b_postIn"].default)
+        self.assertTrue(inspect.signature(OrdersManager.create_or_post_invoice).parameters["b_postIn"].default)
+
+    def make_real(self, b_posted=True):
+        row = MagicMock(Количество=3.0, Цена=10.0, ПроцентСкидкиНаценки=0.0)
+        row.Номенклатура.Артикул = "A-1"
+        real = MagicMock(Проведен=b_posted)
+        real.Товары = [row]
+        return real
+
+    def test_return_validation_and_dry_run(self):
+        c = conn(read_only=False)
+        ref = mref()
+        ref.GetObject.return_value = self.make_real()
+        c.documents._ref_by_uuid = lambda n, u: ref
+        r = c.documents.create_return("u", [{"article": "A-1", "quantity": 9}], b_dryRunIn=True)
+        self.assertIn("продано 3.0", r.l_errors[0])
+        r = c.documents.create_return("u", [{"article": "A-1", "quantity": 1}], b_dryRunIn=True)
+        self.assertTrue(r.b_ok)
+        c.c_v8.Documents.ВозвратТоваровОтПокупателя.CreateDocument.assert_not_called()
+        c.documents._ref_by_uuid = lambda n, u: None
+        with self.assertRaises(NotFoundError):
+            c.documents.create_return("u")
+
+    def test_post_unpost(self):
+        c = conn(read_only=False)
+        obj = MagicMock(Проведен=False, Номер="9")
+        ref = mref()
+        ref.GetObject.return_value = obj
+        c.documents._find_uuid_any_type = lambda u: ("РеализацияТоваровУслуг", ref)
+        r = c.documents.post("u", b_dryRunIn=True)
+        obj.Write.assert_not_called()
+        c.documents.post("u")
+        obj.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Posting)
+        obj.Проведен = True
+        c.documents.unpost("u")
+        obj.Write.assert_called_with(c.c_v8.DocumentWriteMode.UndoPosting)
+        self.assertIn("вже в потрібному стані", c.documents.post("u", b_dryRunIn=True).l_warnings[0])
+
+    def test_get_and_print(self):
+        c = conn()
+        attr = MagicMock(); attr.Имя = "Контрагент"
+        col = MagicMock(); col.Имя = "Количество"
+        ts = MagicMock(); ts.Имя = "Товары"; ts.Реквизиты = [col]
+        obj = MagicMock(Номер="5", Проведен=True, Контрагент="К", Дата=None)
+        obj.Метаданные.return_value = MagicMock(Реквизиты=[attr], ТабличныеЧасти=[ts])
+        obj.Товары = [MagicMock(Количество=2)]
+        ref = mref()
+        ref.GetObject.return_value = obj
+        c.documents._find_doc = lambda t, i: ref
+        d = c.documents.get("РеализацияТоваровУслуг", "5")
+        self.assertEqual((d["number"], d["posted"], d["header"]["Контрагент"], d["tables"]["Товары"][0]["Количество"]), ("5", True, "К", 2))
+        c.orders._print_document_object = MagicMock(return_value=b"%PDF")
+        self.assertEqual(c.documents.print("РеализацияТоваровУслуг", "5", "Накладная"), b"%PDF")
+        self.assertEqual(c.orders._print_document_object.call_args[0][1][0], "Накладная")
+        c.orders._print_document_object = MagicMock(return_value=None)
+        with self.assertRaises(OneCError):
+            c.documents.print("РеализацияТоваровУслуг", "5")
+        with self.assertRaises(ValidationError):
+            c.documents.get("Nope", "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

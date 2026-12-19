@@ -150,8 +150,10 @@ try:
     
     # Test PropertiesManager when connection is not active
     assert c_conn.properties.get_assigned_properties("ART001") == []
+    c_conn.read_only = False  # write_batch now calls guard_write first; here we test the "no connection" branch
     assert c_conn.properties.write("ART001", "Колір", "Зелений") is False
     assert c_conn.properties.write_batch("ART001", [{"name": "Колір", "value": "Зелений"}]) == []
+    c_conn.read_only = True
     assert c_conn.properties.delete("ART001", "Колір") is False
     assert c_conn.properties.get_all_definitions() == []
     print("Success: PropertiesManager tested with no active connection.")

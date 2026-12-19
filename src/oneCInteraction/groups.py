@@ -1,3 +1,5 @@
+from .errors import ValidationError
+from ._com import uuid_of
 from .log import log_sys
 from . import structures
 
@@ -151,3 +153,37 @@ class GroupsManager:
         except Exception as e:
             log_sys(f"Error in getFullGroupPath: {e}", 1)
             return ""
+
+    def create(self, s_nameIn: str, s_parentNameIn: str = "", b_dryRunIn: bool = False) -> structures.WriteResult:
+        """Creates a product group (folder of Справочник.Номенклатура), optionally under an existing parent group."""
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("create_group", b_dryRunIn, d_fields={"name": s_nameIn, "parent": s_parentNameIn})
+        if not (s_nameIn or "").strip():
+            c_plan.l_errors.append("Назва групи обов'язкова.")
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            c_parent = None
+            if s_parentNameIn:
+                c_grp = self.get_by_name(s_parentNameIn)
+                if c_grp is None:
+                    c_plan.l_errors.append(f"Батьківську групу '{s_parentNameIn}' не знайдено.")
+                else:
+                    c_parent = c_grp.c_ref
+            if not c_plan.l_errors:
+                c_dup = self.c_connection.first_ref(
+                    "SELECT TOP 1 Ссылка AS Ref FROM Справочник.Номенклатура WHERE ЭтоГруппа = ИСТИНА AND ПометкаУдаления = ЛОЖЬ "
+                    "AND Наименование = &N AND Родитель = &P",
+                    {"N": s_nameIn, "P": c_parent if c_parent is not None else self.c_v8.Catalogs.Номенклатура.EmptyRef()})
+                if c_dup is not None:
+                    c_plan.l_errors.append(f"Група '{s_nameIn}' вже існує{' у ' + s_parentNameIn if s_parentNameIn else ''}.")
+            if c_plan.l_errors or b_dryRunIn:
+                if c_plan.l_errors and not b_dryRunIn:
+                    raise ValidationError("; ".join(c_plan.l_errors), c_plan.l_errors)
+                return c_plan
+            c_folder = self.c_v8.Catalogs.Номенклатура.CreateFolder()
+            c_folder.Наименование = s_nameIn
+            if c_parent is not None:
+                c_folder.Родитель = c_parent
+            self.c_connection.com_write(c_folder, f"групу '{s_nameIn}'")
+            c_plan.s_uuid, c_plan.s_code = uuid_of(self.c_v8, c_folder.Ссылка), str(self.c_v8.String(c_folder.Код))
+        return c_plan

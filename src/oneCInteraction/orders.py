@@ -13,8 +13,9 @@ class OrdersManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
-    def push(self, c_orderObjIn) -> str:
-        """Pushes a new customer order to 1C database, returning the created order number or empty string."""
+    def push(self, c_orderObjIn, b_postIn: bool = True) -> str:
+        """Pushes a new customer order to 1C database, returning the created order number or empty string.
+        b_postIn=False saves the document without posting (default True keeps the legacy behaviour)."""
         if not self.c_v8:
             log_sys("Failed to push order: No connection to 1C. Returning \"\"", 1)
             return ""
@@ -362,8 +363,8 @@ class OrdersManager:
             log_sys(f"Order comment: {s_full_comment}")
 
             try:
-                log_sys("Everything done. Trying to post order...")
-                c_newOrder.Write(self.c_v8.DocumentWriteMode.Posting)
+                log_sys("Everything done. Trying to post order..." if b_postIn else "Everything done. Saving order without posting...")
+                c_newOrder.Write(self.c_v8.DocumentWriteMode.Posting if b_postIn else self.c_v8.DocumentWriteMode.Write)
                 log_sys(f"Order was successfully posted. Code: {c_newOrder.Номер}")
                 c_orderObjIn.n_orderCode = c_newOrder.Номер
                 try:
@@ -979,13 +980,14 @@ class OrdersManager:
             log_sys(f"print_delivery_note_pdf: Exception during delivery note generation for '{order_identifier}': {e}", 1)
             return None
 
-    def create_or_post_realization(self, order_identifier: str, post_existing_draft: bool = True) -> dict:
+    def create_or_post_realization(self, order_identifier: str, post_existing_draft: bool = True, b_postIn: bool = True) -> dict:
         """
         Finds or creates a РеализацияТоваровУслуг based on ЗаказПокупателя.
         Attempts to post it (DocumentWriteMode.Posting).
         If posting fails (e.g. stock/party deficiency), falls back to saving as draft (DocumentWriteMode.Write).
         post_existing_draft=False: an already existing unposted realization is returned as is (not posted),
         so a draft a 1C user is still editing is not posted behind their back.
+        b_postIn=False never posts (neither an existing draft nor the new document); default True keeps the legacy behaviour.
         Returns dict with status and details.
         """
         if not self.c_v8:
@@ -1049,7 +1051,7 @@ class OrdersManager:
                         "warning": None
                     }
 
-                if not post_existing_draft:
+                if not post_existing_draft or not b_postIn:
                     warn = f"У 1С є непроведена реалізація №{realize_num}: проведіть її в 1С"
                     log_sys(f"create_or_post_realization: existing draft #{realize_num} left unposted by request")
                     return {
@@ -1110,10 +1112,10 @@ class OrdersManager:
             is_posted = False
             warning = None
 
-            # Attempt posting first
+            # Attempt posting first (skipped with b_postIn=False: plain save)
             try:
-                c_realizeObj.Write(self.c_v8.DocumentWriteMode.Posting)
-                is_posted = True
+                c_realizeObj.Write(self.c_v8.DocumentWriteMode.Posting if b_postIn else self.c_v8.DocumentWriteMode.Write)
+                is_posted = bool(b_postIn)
                 log_sys(f"create_or_post_realization: Successfully created and posted realization #{c_realizeObj.Номер}")
             except Exception as post_err:
                 # Fallback to saving as draft
@@ -1145,7 +1147,7 @@ class OrdersManager:
             log_sys(f"create_or_post_realization: Unexpected error: {e}", 1)
             return {"success": False, "error": str(e)}
 
-    def create_or_post_invoice(self, order_identifier: str) -> dict:
+    def create_or_post_invoice(self, order_identifier: str, b_postIn: bool = True) -> dict:
         """
         Finds or creates a СчетНаОплатуПокупателю based on ЗаказПокупателя.
         Attempts to post it (DocumentWriteMode.Posting).
@@ -1237,10 +1239,10 @@ class OrdersManager:
             is_posted = False
             warning = None
 
-            # Attempt posting first
+            # Attempt posting first (skipped with b_postIn=False: plain save)
             try:
-                c_invObj.Write(self.c_v8.DocumentWriteMode.Posting)
-                is_posted = True
+                c_invObj.Write(self.c_v8.DocumentWriteMode.Posting if b_postIn else self.c_v8.DocumentWriteMode.Write)
+                is_posted = bool(b_postIn)
                 log_sys(f"create_or_post_invoice: Successfully created and posted invoice #{c_invObj.Номер}")
             except Exception as post_err:
                 warning = f"Рахунок збережено як чорновик (без проведення): {post_err}"
