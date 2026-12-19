@@ -1,4 +1,3 @@
-import inspect
 import os
 from datetime import datetime
 import sys
@@ -59,18 +58,33 @@ def get_logs_dir() -> str:
 
 LOGS_DIR = get_logs_dir()
 
+_logs_dir_cache = {}
+
+
+def _cached_logs_dir() -> str:
+    """get_logs_dir() walks the file system; cache it per (env, __main__) so log_sys stays cheap in loops."""
+    main_module = sys.modules.get('__main__')
+    key = (os.environ.get('ONEC_LOGS_DIR'), os.environ.get('LOGS_DIR'),
+           getattr(main_module, '__file__', None), sys.argv[0] if sys.argv else None)
+    if key not in _logs_dir_cache:
+        _logs_dir_cache.clear()
+        _logs_dir_cache[key] = get_logs_dir()
+    return _logs_dir_cache[key]
+
+
 def log_sys(message, errorFlag = 0, user_id = None):
     caller_filename = "system"
     try:
-        caller_frame = inspect.stack()[1]
-        caller_filename = os.path.basename(caller_frame.filename)
+        # sys._getframe is O(1); inspect.stack() read source files for the whole stack on every call
+        caller_filename = os.path.basename(sys._getframe(1).f_code.co_filename)
     except Exception:
         pass
 
     log_filename = f"{caller_filename.split('.')[0]}.log"
-    log_text = f"[{datetime.now().strftime('%H:%M %d.%m.%Y')}]{'[ERROR]' if errorFlag else '\t'} {message}\n"
+    s_level = '[ERROR]' if errorFlag else '\t'
+    log_text = f"[{datetime.now().strftime('%H:%M %d.%m.%Y')}]{s_level} {message}\n"
 
-    current_logs_dir = get_logs_dir()
+    current_logs_dir = _cached_logs_dir()
     try:
         folder_path = os.path.join(current_logs_dir, 'system')
         os.makedirs(folder_path, exist_ok=True)
