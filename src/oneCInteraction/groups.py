@@ -1,4 +1,7 @@
+from ._com import uuid_of
 from .log import log_sys
+from .errors import OneCError, NotFoundError, ValidationError
+from ._compat import legacy_result
 from . import structures
 
 class GroupsManager:
@@ -9,11 +12,10 @@ class GroupsManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
+    @legacy_result(lambda: [])
     def get_tree(self, sl_ignoredCategoriesNamesIn: list) -> list:
         """Retrieves and builds hierarchical group structure excluding ignored names."""
-        if not self.c_v8:
-            log_sys("Failed to get hierarchical groups: No connection to 1C.", 1)
-            return []
+        self.c_connection.require_c_v8()
 
         try:
             c_ignoredVl = self.c_v8.NewObject("ValueList")
@@ -94,15 +96,15 @@ class GroupsManager:
             log_sys(f"Successfully fetched and organized {len(d_groupsDict)} groups.")
             return l_rootGroups
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in getHierarchicalGroups: {e}", 1)
-            return []
+            raise OneCError(f"Error in getHierarchicalGroups: {e}") from e
 
+    @legacy_result(lambda: None)
     def get_by_name(self, s_nameIn: str):
         """Finds a single category Group by its name."""
-        if not self.c_v8:
-            log_sys("Failed to get category: No connection to 1C. Returning None", 1)
-            return None
+        self.c_connection.require_c_v8()
 
         try:
             log_sys(f"Trying to get category by name: {s_nameIn}...")
@@ -118,8 +120,7 @@ class GroupsManager:
 
             c_result = c_query.Execute()
             if c_result.IsEmpty():
-                log_sys(f"Category '{s_nameIn}' not found. Returning None", 1)
-                return None
+                raise NotFoundError(f"Category '{s_nameIn}' not found")
 
             c_selection = c_result.Select()
             c_selection.Next()
@@ -127,10 +128,12 @@ class GroupsManager:
             s_groupCode = self.c_v8.String(c_selection.Code)
             log_sys(f"Category '{s_nameIn}' successfully found.")
             return structures.Group(s_groupNameIn=c_selection.Name, l_nomenclaturesIn=[], c_refIn=c_selection.Ref, s_codeIn=s_groupCode)
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in getCategoryByName: {e}", 1)
-            return None
+            raise OneCError(f"Error in getCategoryByName: {e}") from e
 
+    @legacy_result(lambda: "")
     def get_full_path(self, c_groupRefIn) -> str:
         """Returns the full hierarchical path of the group (e.g. 'Parent > Subgroup')."""
         if c_groupRefIn is None or c_groupRefIn.IsEmpty():
@@ -148,6 +151,41 @@ class GroupsManager:
             s_fullPath = " > ".join(l_pathParts)
             log_sys(f"Full group path built: '{s_fullPath}'")
             return s_fullPath
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in getFullGroupPath: {e}", 1)
-            return ""
+            raise OneCError(f"Error in getFullGroupPath: {e}") from e
+
+    def create(self, s_nameIn: str, s_parentNameIn: str = "", b_dryRunIn: bool = False) -> structures.WriteResult:
+        """Creates a product group (folder of Справочник.Номенклатура), optionally under an existing parent group."""
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("create_group", b_dryRunIn, d_fields={"name": s_nameIn, "parent": s_parentNameIn})
+        if not (s_nameIn or "").strip():
+            c_plan.l_errors.append("Назва групи обов'язкова.")
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            c_parent = None
+            if s_parentNameIn:
+                c_grp = self.get_by_name(s_parentNameIn)
+                if c_grp is None:
+                    c_plan.l_errors.append(f"Батьківську групу '{s_parentNameIn}' не знайдено.")
+                else:
+                    c_parent = c_grp.c_ref
+            if not c_plan.l_errors:
+                c_dup = self.c_connection.first_ref(
+                    "SELECT TOP 1 Ссылка AS Ref FROM Справочник.Номенклатура WHERE ЭтоГруппа = ИСТИНА AND ПометкаУдаления = ЛОЖЬ "
+                    "AND Наименование = &N AND Родитель = &P",
+                    {"N": s_nameIn, "P": c_parent if c_parent is not None else self.c_v8.Catalogs.Номенклатура.EmptyRef()})
+                if c_dup is not None:
+                    c_plan.l_errors.append(f"Група '{s_nameIn}' вже існує{' у ' + s_parentNameIn if s_parentNameIn else ''}.")
+            if c_plan.l_errors or b_dryRunIn:
+                if c_plan.l_errors and not b_dryRunIn:
+                    raise ValidationError("; ".join(c_plan.l_errors), c_plan.l_errors)
+                return c_plan
+            c_folder = self.c_v8.Catalogs.Номенклатура.CreateFolder()
+            c_folder.Наименование = s_nameIn
+            if c_parent is not None:
+                c_folder.Родитель = c_parent
+            self.c_connection.com_write(c_folder, f"групу '{s_nameIn}'")
+            c_plan.s_uuid, c_plan.s_code = uuid_of(self.c_v8, c_folder.Ссылка), str(self.c_v8.String(c_folder.Код))
+        return c_plan

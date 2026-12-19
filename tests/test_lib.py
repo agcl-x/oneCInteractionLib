@@ -8,7 +8,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..',
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-try:
+
+def test_legacy_contract():
+    """Pre-1.6 contract: structures, connection strings and legacy managers returning empty values without a connection."""
     from datetime import datetime
     from oneCInteraction import Connection, Customer, Order, OrderItem, Nomenclature, Variety, Price, Characteristic, Property, Group, Category, DiscountGroup
     from oneCInteraction.log import log_sys, LOGS_DIR
@@ -150,8 +152,10 @@ try:
     
     # Test PropertiesManager when connection is not active
     assert c_conn.properties.get_assigned_properties("ART001") == []
+    c_conn.read_only = False  # write_batch now calls guard_write first; here we test the "no connection" branch
     assert c_conn.properties.write("ART001", "Колір", "Зелений") is False
     assert c_conn.properties.write_batch("ART001", [{"name": "Колір", "value": "Зелений"}]) == []
+    c_conn.read_only = True
     assert c_conn.properties.delete("ART001", "Колір") is False
     assert c_conn.properties.get_all_definitions() == []
     print("Success: PropertiesManager tested with no active connection.")
@@ -208,6 +212,7 @@ try:
         pass
     print("Success: Log functions tested and verified.")
     
-except Exception as e:
-    print(f"FAIL: {e}")
-    sys.exit(1)
+
+
+if __name__ == "__main__":
+    test_legacy_contract()

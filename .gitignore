@@ -17,3 +17,13 @@ dist/
 venv/
 .venv/
 env/
+# Runtime output and local dumps (never commit / never ship in sdist)
+logs/
+**/logs/
+exports/
+*.log
+search_res*.txt
+search_out.txt
+reason.txt
+temp_conv.txt
+.env

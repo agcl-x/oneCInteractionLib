@@ -1,10 +1,13 @@
 import re
 import sys
+import threading
+import warnings
 from typing import Optional
-import pythoncom
 import pytz
-import win32com.client
 from .log import log_sys
+from ._compat import ReadOnlyWarning
+from .errors import OneCError, ReadOnlyError, NotFoundError, ValidationError
+from ._com import clamp_limit, com_date, to_simple, uuid_of
 from .nomenclature import NomenclatureManager
 from .groups import GroupsManager
 from .orders import OrdersManager
@@ -13,13 +16,28 @@ from .categories import CategoriesManager
 from .customers import CustomersManager
 from .discounts import DiscountsManager
 from .properties import PropertiesManager
+from .analytics import AnalyticsManager
+from .documents import DocumentsManager
 
 
 def mask_connection_string(s_conn: str) -> str:
     """Masks password in connection string for safe logging."""
     if not s_conn:
         return ""
-    return re.sub(r"(?i)(Pwd\s*=\s*')[^']*(')", r"\g<1>***\g<2>", s_conn)
+    return re.sub(r"(?i)(Pwd\s*=\s*')(?:[^']|'')*(')", r"\g<1>***\g<2>", s_conn)
+
+
+def quote_conn_value(s_valueIn) -> str:
+    """Quotes one value of a 1C connection string: wraps it in single quotes and doubles any quote inside,
+    so a password or path containing ' or ; can neither break the string nor inject extra parameters."""
+    return "'" + str(s_valueIn or "").replace("'", "''") + "'"
+
+
+def build_connection_string(s_pathIn=None, s_serverIn=None, s_databaseNameIn=None, s_usernameIn="", s_passwordIn="") -> str:
+    q = quote_conn_value
+    if s_pathIn:
+        return f"File={q(s_pathIn)};Usr={q(s_usernameIn)};Pwd={q(s_passwordIn)};"
+    return f"Srvr={q(s_serverIn)};Ref={q(s_databaseNameIn)};Usr={q(s_usernameIn)};Pwd={q(s_passwordIn)};"
 
 
 def format_com_error(e: Exception, s_prog_id: str = "V83.COMConnector") -> str:
@@ -97,9 +115,16 @@ class Connection:
         s_passwordIn: str = "",
         s_serverIn: Optional[str] = None,
         s_databaseNameIn: Optional[str] = None,
-        s_progIdIn: str = "V83.COMConnector"
+        s_progIdIn: str = "V83.COMConnector",
+        read_only: bool = True,
+        legacy_errors: bool = True
     ):
-        """Initializes connection details, saves required codes, and instantiates managers."""
+        """Initializes connection details, saves required codes, and instantiates managers.
+
+        read_only=True (default): new write methods raise ReadOnlyError; legacy write methods (orders.push,
+        customers.create, ...) still write in 1.6 but emit ReadOnlyWarning - in 2.0 they raise too.
+        legacy_errors=True (default in 1.6): legacy getters return None/[]/""/False on failure (with a
+        DeprecationWarning); False makes them raise NotFoundError/ValidationError/OneCError like in 2.0."""
         has_file = bool(s_oneCDatabasePathIn)
         has_server = bool(s_serverIn or s_databaseNameIn)
 
@@ -119,11 +144,13 @@ class Connection:
         self.s_username = s_usernameIn
         self.s_password = s_passwordIn
         self.s_prog_id = s_progIdIn
-
-        if has_file:
-            self.s_connection_string = f"File='{s_oneCDatabasePathIn}';Usr='{s_usernameIn}';Pwd='{s_passwordIn}';"
-        else:
-            self.s_connection_string = f"Srvr='{s_serverIn}';Ref='{s_databaseNameIn}';Usr='{s_usernameIn}';Pwd='{s_passwordIn}';"
+        # Safe mode: new write methods raise ReadOnlyError unless read_only=False is passed explicitly.
+        self.read_only = read_only
+        self.legacy_errors = legacy_errors
+        self._warned_legacy_writes = set()
+        # COM objects live in the thread that connected: one Connection per thread; lock guards re-entrant use.
+        self.lock = threading.RLock()
+        self._owner_thread = None
 
         self.c_v8 = None
         self.s_last_error = ""
@@ -143,6 +170,8 @@ class Connection:
         self.customers = CustomersManager(self)
         self.discounts = DiscountsManager(self)
         self.properties = PropertiesManager(self)
+        self.analytics = AnalyticsManager(self)
+        self.documents = DocumentsManager(self)
 
     @classmethod
     def create_file(
@@ -150,14 +179,18 @@ class Connection:
         s_databasePathIn: str,
         s_usernameIn: str = "",
         s_passwordIn: str = "",
-        s_progIdIn: str = "V83.COMConnector"
+        s_progIdIn: str = "V83.COMConnector",
+        read_only: bool = True,
+        legacy_errors: bool = True
     ) -> "Connection":
         """Factory method to create a Connection to a file-based 1C database."""
         return cls(
             s_oneCDatabasePathIn=s_databasePathIn,
             s_usernameIn=s_usernameIn,
             s_passwordIn=s_passwordIn,
-            s_progIdIn=s_progIdIn
+            s_progIdIn=s_progIdIn,
+            read_only=read_only,
+            legacy_errors=legacy_errors
         )
 
     @classmethod
@@ -167,7 +200,9 @@ class Connection:
         s_databaseNameIn: str,
         s_usernameIn: str = "",
         s_passwordIn: str = "",
-        s_progIdIn: str = "V83.COMConnector"
+        s_progIdIn: str = "V83.COMConnector",
+        read_only: bool = True,
+        legacy_errors: bool = True
     ) -> "Connection":
         """Factory method to create a Connection to a 1C:Enterprise server cluster database."""
         return cls(
@@ -175,8 +210,24 @@ class Connection:
             s_passwordIn=s_passwordIn,
             s_serverIn=s_serverIn,
             s_databaseNameIn=s_databaseNameIn,
-            s_progIdIn=s_progIdIn
+            s_progIdIn=s_progIdIn,
+            read_only=read_only,
+            legacy_errors=legacy_errors
         )
+
+    @property
+    def s_connection_string(self) -> str:
+        """1C COM connection string, built on demand with every value quoted (see quote_conn_value).
+        Contains the password: never log it, use mask_connection_string()."""
+        if getattr(self, "_s_connection_string_override", None):
+            return self._s_connection_string_override
+        return build_connection_string(self.s_oneCDatabasePath, self.s_server, self.s_database_name,
+                                       self.s_username, self.s_password)
+
+    @s_connection_string.setter
+    def s_connection_string(self, s_valueIn: str) -> None:
+        # kept for callers that assign a hand-made string (pre-1.6 attribute)
+        self._s_connection_string_override = s_valueIn
 
     def initiate_connection(self) -> None:
         """Establishes COM connection to 1C and caches price type references."""
@@ -188,6 +239,8 @@ class Connection:
         s_masked = mask_connection_string(self.s_connection_string)
         log_sys(f"Trying to initiate connection ({s_masked})...")
         try:
+            import pythoncom  # pywin32 is imported lazily, so the package (and its tests) import on any OS
+            import win32com.client
             try:
                 pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
             except Exception:
@@ -213,6 +266,7 @@ class Connection:
                 return
 
             self.s_last_error = ""
+            self._owner_thread = threading.get_ident()
             log_sys(f"Successfully connected to 1C ({s_masked}).")
         except Exception as e:
             s_reason = format_com_error(e, self.s_prog_id)
@@ -267,3 +321,215 @@ class Connection:
         self.c_v8 = None
         #pythoncom.CoUninitialize()
         log_sys("1C connection closed successfully.")
+
+    # ---- context manager -------------------------------------------------
+    def __enter__(self) -> "Connection":
+        self.initiate_connection()
+        if not self.c_v8:
+            raise OneCError(f"Не вдалося підключитися до 1С: {self.s_last_error}")
+        return self
+
+    def __exit__(self, c_excTypeIn, c_excIn, c_tbIn) -> bool:
+        self.close_connection()
+        return False
+
+    # ---- safety helpers for managers -------------------------------------
+    def require_connection(self):
+        """Returns the live COM object or raises OneCError (also when used from a foreign thread)."""
+        if not self.c_v8:
+            raise OneCError("Немає з'єднання з 1С. Викличте initiate_connection() або використайте 'with Connection(...)'.")
+        if self._owner_thread is not None and self._owner_thread != threading.get_ident():
+            raise OneCError("COM-з'єднання створено в іншому потоці: створіть окремий Connection для кожного потоку.")
+        return self.c_v8
+
+    def require_c_v8(self):
+        """Live COM object or OneCError. Unlike require_connection() it does not check the owner thread,
+        so legacy managers keep working for callers that share one Connection between threads."""
+        if not self.c_v8:
+            raise OneCError("Немає з'єднання з 1С. Викличте initiate_connection() або використайте 'with Connection(...)'.")
+        return self.c_v8
+
+    def guard_legacy_write(self, s_methodIn: str) -> None:
+        """Guard for legacy write methods. 1.6: in read_only mode warns (ReadOnlyWarning) and still writes,
+        so existing integrations keep working. 2.0: raises ReadOnlyError like guard_write()."""
+        if not self.read_only:
+            return
+        if s_methodIn not in self._warned_legacy_writes:
+            self._warned_legacy_writes.add(s_methodIn)
+            log_sys(f"{s_methodIn} called on a read_only connection: allowed in 1.6, raises ReadOnlyError in 2.0. "
+                    f"Pass read_only=False to Connection to keep writing.", 1)
+        warnings.warn(
+            f"{s_methodIn} writes to 1C although the connection is read_only. oneCInteraction 2.0 raises "
+            f"ReadOnlyError here: create the Connection with read_only=False.", ReadOnlyWarning, stacklevel=3)
+
+    def guard_write(self, b_dryRunIn: bool = False) -> None:
+        """Raises ReadOnlyError for a real write in read_only mode. Dry runs write nothing and are always allowed."""
+        if self.read_only and not b_dryRunIn:
+            raise ReadOnlyError("З'єднання працює в режимі «тільки читання» (read_only=True). Запис вимкнено.")
+
+    def query_rows(self, s_textIn: str, d_paramsIn: dict = None, n_limitIn: int = None) -> list:
+        """Runs a 1C query and returns a list of dicts with JSON-safe values (column name -> value).
+        At most n_limitIn rows are read (default 1000). Parameters go through Query.SetParameter."""
+        n_limit = clamp_limit(n_limitIn)
+        c_v8 = self.require_connection()
+        with self.lock:
+            try:
+                c_query = c_v8.NewObject("Query")
+                c_query.Text = s_textIn
+                for s_key, c_val in (d_paramsIn or {}).items():
+                    c_query.SetParameter(s_key, com_date(c_val) if hasattr(c_val, "tzinfo") else c_val)
+                c_result = c_query.Execute()
+                if c_result is None or c_result.IsEmpty():
+                    return []
+                c_cols = c_result.Columns
+                l_names = [str(c_cols.Get(i).Name) for i in range(c_cols.Count())]
+                c_sel = c_result.Select()
+                l_rows = []
+                while c_sel.Next() and len(l_rows) < n_limit:
+                    # columns aliased '...Ref' come back as the UUID string of the reference (not its presentation)
+                    l_rows.append({s: (uuid_of(c_v8, getattr(c_sel, s)) if s.endswith("Ref") else to_simple(c_v8, getattr(c_sel, s)))
+                                   for s in l_names})
+                return l_rows
+            except OneCError:
+                raise
+            except Exception as e:
+                raise OneCError(f"Помилка запиту до 1С: {format_com_error(e, self.s_prog_id)}") from e
+
+    def find_ref(self, s_catalogIn: str, s_nameIn: str = "", s_codeIn: str = "", s_whatIn: str = ""):
+        """Finds a catalog item by code or exact name; raises NotFoundError (Ukrainian text) when missing."""
+        c_cat = getattr(self.require_connection().Catalogs, s_catalogIn)
+        c_ref = c_cat.FindByCode(s_codeIn) if s_codeIn else c_cat.FindByDescription(s_nameIn, True)
+        if c_ref.IsEmpty():
+            raise NotFoundError(f"{s_whatIn or s_catalogIn} '{s_codeIn or s_nameIn}' не знайдено в довіднику {s_catalogIn}.")
+        return c_ref
+
+    def find_by_uuid(self, s_catalogIn: str, s_uuidIn: str, s_whatIn: str = ""):
+        c_v8 = self.require_connection()
+        try:
+            c_ref = getattr(c_v8.Catalogs, s_catalogIn).GetRef(c_v8.NewObject("UUID", s_uuidIn))
+        except Exception:
+            c_ref = None
+        if c_ref is None or c_ref.IsEmpty():
+            raise NotFoundError(f"{s_whatIn or s_catalogIn} з UUID '{s_uuidIn}' не знайдено.")
+        return c_ref
+
+    def first_ref(self, s_textIn: str, d_paramsIn: dict = None):
+        """Runs a query returning a reference in column `Ref`; returns the first COM reference or None."""
+        c_v8 = self.require_connection()
+        with self.lock:
+            c_query = c_v8.NewObject("Query")
+            c_query.Text = s_textIn
+            for s_key, c_val in (d_paramsIn or {}).items():
+                c_query.SetParameter(s_key, c_val)
+            c_res = c_query.Execute()
+            if c_res is None or c_res.IsEmpty():
+                return None
+            c_sel = c_res.Select()
+            c_sel.Next()
+            return c_sel.Ref
+
+    def find_enum(self, s_enumIn: str, s_textIn: str, s_whatIn: str = ""):
+        """Enum value by its metadata name (e.g. НДС20) or by presentation (e.g. '20%')."""
+        c_v8 = self.require_connection()
+        try:
+            return getattr(getattr(c_v8.Enums, s_enumIn), s_textIn)
+        except Exception:
+            pass
+        c_query = c_v8.NewObject("Query")
+        c_query.Text = f"SELECT Ссылка AS Val FROM Перечисление.{s_enumIn}"
+        c_res = c_query.Execute()
+        if c_res is not None and not c_res.IsEmpty():
+            c_sel = c_res.Select()
+            while c_sel.Next():
+                if str(c_v8.String(c_sel.Val)) == s_textIn:
+                    return c_sel.Val
+        raise NotFoundError(f"{s_whatIn or s_enumIn} '{s_textIn}' не знайдено в переліку {s_enumIn}.")
+
+    def com_write(self, c_objIn, s_whatIn: str, c_modeIn=None) -> None:
+        """Writes a 1C object; converts COM failures into OneCError."""
+        try:
+            c_objIn.Write() if c_modeIn is None else c_objIn.Write(c_modeIn)
+        except Exception as e:
+            raise OneCError(f"Не вдалося записати {s_whatIn}: {format_com_error(e, self.s_prog_id)}") from e
+
+    def health_check(self, b_reconnectIn: bool = True) -> dict:
+        """Runs 'SELECT 1'; on failure tries to reconnect once. Returns {'ok', 'reconnected', 'error'}."""
+        def _ping() -> str:
+            try:
+                self.query_rows("SELECT 1 AS One", n_limitIn=1)
+                return ""
+            except OneCError as e:
+                return str(e)
+
+        s_err = _ping()
+        if not s_err:
+            return {"ok": True, "reconnected": False, "error": ""}
+        if not b_reconnectIn:
+            return {"ok": False, "reconnected": False, "error": s_err}
+        log_sys(f"health_check failed ({s_err}). Reconnecting...", 1)
+        self.initiate_connection()
+        s_err = _ping() if self.c_v8 else (self.s_last_error or s_err)
+        return {"ok": not s_err, "reconnected": not s_err, "error": s_err}
+
+    _KINDS = ("Справочники", "Документы", "РегистрыНакопления", "РегистрыСведений")
+
+    def describe_metadata(self, s_kindIn: str, s_nameIn: str = "") -> list:
+        """Lists metadata objects of a kind with their attributes (registers: dimensions/resources too,
+        documents: tabular sections too). s_nameIn narrows to one object. Read only."""
+        if s_kindIn not in self._KINDS:
+            raise ValidationError(f"Невідомий вид метаданих '{s_kindIn}'. Допустимі: {', '.join(self._KINDS)}.")
+        c_v8 = self.require_connection()
+
+        def _names(c_coll) -> list:
+            return [{"name": str(c_coll.Получить(i).Имя), "synonym": str(c_coll.Получить(i).Синоним)}
+                    for i in range(c_coll.Количество())]
+
+        l_out = []
+        with self.lock:
+            try:
+                c_kind = getattr(c_v8.Метаданные, s_kindIn)
+                for i in range(c_kind.Количество()):
+                    c_obj = c_kind.Получить(i)
+                    if s_nameIn and str(c_obj.Имя) != s_nameIn:
+                        continue
+                    d_obj = {"name": str(c_obj.Имя), "synonym": str(c_obj.Синоним), "attributes": _names(c_obj.Реквизиты)}
+                    if s_kindIn in ("РегистрыНакопления", "РегистрыСведений"):
+                        d_obj["dimensions"] = _names(c_obj.Измерения)
+                        d_obj["resources"] = _names(c_obj.Ресурсы)
+                    if s_kindIn == "Документы":
+                        d_obj["tabular_sections"] = [
+                            {**d, "attributes": _names(c_obj.ТабличныеЧасти.Получить(j).Реквизиты)}
+                            for j, d in enumerate(_names(c_obj.ТабличныеЧасти))]
+                    l_out.append(d_obj)
+            except Exception as e:
+                raise OneCError(f"Не вдалося прочитати метадані: {format_com_error(e, self.s_prog_id)}") from e
+        if s_nameIn and not l_out:
+            raise NotFoundError(f"Об'єкт метаданих '{s_nameIn}' ({s_kindIn}) не знайдено.")
+        return l_out
+
+    # normalised name (lower case, no spaces/underscores) -> (1C table, is_enum)
+    _CATALOGS = {
+        "warehouses": ("Справочник.Склады", False), "склады": ("Справочник.Склады", False), "склади": ("Справочник.Склады", False),
+        # units come from the classifier: ЕдиницыИзмерения is per-product in УТ 10.3, the classifier is what create() accepts by name
+        "units": ("Справочник.КлассификаторЕдиницИзмерения", False), "единицыизмерения": ("Справочник.КлассификаторЕдиницИзмерения", False), "одиниці": ("Справочник.КлассификаторЕдиницИзмерения", False),
+        "pricetypes": ("Справочник.ТипыЦенНоменклатуры", False), "типыценноменклатуры": ("Справочник.ТипыЦенНоменклатуры", False), "видицін": ("Справочник.ТипыЦенНоменклатуры", False),
+        "nomenclaturekinds": ("Справочник.ВидыНоменклатуры", False), "видыноменклатуры": ("Справочник.ВидыНоменклатуры", False), "видиноменклатури": ("Справочник.ВидыНоменклатуры", False),
+        "vatrates": ("Перечисление.СтавкиНДС", True), "ставкиндс": ("Перечисление.СтавкиНДС", True), "ставкипдв": ("Перечисление.СтавкиНДС", True),
+        "organizations": ("Справочник.Организации", False), "организации": ("Справочник.Организации", False), "організації": ("Справочник.Организации", False),
+    }
+
+    def get_catalog(self, s_nameIn: str, n_limitIn: int = 1000) -> list:
+        """Simple reference lists for hints: warehouses, units, price_types, nomenclature_kinds, vat_rates, organizations.
+        Returns [{'code', 'name'}] (VAT rates: code is empty). Read only."""
+        t_cat = self._CATALOGS.get(re.sub(r"[\s_\-]", "", s_nameIn or "").lower())
+        if not t_cat:
+            raise ValidationError(f"Невідомий довідник '{s_nameIn}'. Допустимі: warehouses, units, price_types, nomenclature_kinds, vat_rates, organizations.")
+        s_table, b_enum = t_cat
+        n_limit = clamp_limit(n_limitIn)
+        if b_enum:
+            l_rows = self.query_rows(f"SELECT TOP {n_limit} Ссылка AS Val FROM {s_table}", n_limitIn=n_limit)
+            return [{"code": "", "name": r["Val"]} for r in l_rows]
+        l_rows = self.query_rows(
+            f"SELECT TOP {n_limit} Код AS Code, Наименование AS Name FROM {s_table} "
+            f"WHERE ПометкаУдаления = ЛОЖЬ ORDER BY Наименование", n_limitIn=n_limit)
+        return [{"code": r["Code"], "name": r["Name"]} for r in l_rows]

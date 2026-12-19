@@ -1,4 +1,8 @@
+import re
+from ._com import clamp_limit
 from .log import log_sys
+from .errors import OneCError, NotFoundError, ValidationError
+from ._compat import legacy_result
 from . import structures
 
 class CustomersManager:
@@ -9,14 +13,14 @@ class CustomersManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
+    @legacy_result(lambda: "")
     def create(self, c_customerIn) -> str:
         """
         Creates a new counterparty in 1C using the parameters from a Customer object.
         Returns the code of the created counterparty or empty string if failed.
         """
-        if not self.c_v8:
-            log_sys("Failed to create customer: No connection to 1C.", 1)
-            return ""
+        self.c_connection.guard_legacy_write("customers.create")
+        self.c_connection.require_c_v8()
 
         try:
             log_sys("Creating new customer/counterparty in 1C...")
@@ -108,27 +112,25 @@ class CustomersManager:
 
             return s_code
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Failed to create counterparty: {e}", 1)
-            return ""
+            raise OneCError(f"Failed to create counterparty: {e}") from e
 
+    @legacy_result(lambda: None)
     def get(self, s_codeIn: str):
         """Retrieves and parses a customer/counterparty by its 1C code."""
-        if not self.c_v8:
-            log_sys("Failed to get customer: No connection to 1C. Returning None", 1)
-            return None
+        self.c_connection.require_c_v8()
 
         if len(s_codeIn) < 1:
-            log_sys(f"Failed to get customer: Wrong code format ({s_codeIn}). Returning None", 1)
-            return None
+            raise ValidationError(f"Failed to get customer: Wrong code format ({s_codeIn})")
 
         try:
             log_sys(f"Searching for customer with code: {s_codeIn}...")
             c_clientRef = self.c_v8.Catalogs.Контрагенты.FindByCode(s_codeIn)
 
             if c_clientRef.IsEmpty():
-                log_sys(f"Customer with code {s_codeIn} not found in 1C.", 1)
-                return None
+                raise NotFoundError(f"Customer with code {s_codeIn} not found in 1C.")
 
             log_sys("Customer found. Extracting data...")
             c_clientObj = c_clientRef.GetObject()
@@ -193,14 +195,16 @@ class CustomersManager:
             )
             return c_customer
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error occurred while retrieving customer {s_codeIn}: {e}", 1)
-            return None
+            raise OneCError(f"Error occurred while retrieving customer {s_codeIn}: {e}") from e
 
     def ensure_default_contract(self, c_clientRef, s_role: str = ""):
         """Ensures that the counterparty has a default contract. Creates one if missing."""
         try:
             if c_clientRef.ОсновнойДоговорКонтрагента.IsEmpty():
+                self.c_connection.guard_legacy_write("customers.ensure_default_contract")
                 log_sys("Counteragent has no default contract. Creating one...")
                 c_contract = self.c_v8.Catalogs.ДоговорыКонтрагентов.CreateItem()
                 c_contract.Владелец = c_clientRef
@@ -286,3 +290,32 @@ class CustomersManager:
                 log_sys("Default contract successfully created and assigned.")
         except Exception as e:
             log_sys(f"Failed to ensure default contract: {e}", 1)
+
+    def search(self, s_queryIn: str, n_limitIn: int = 20) -> list:
+        """Finds counterparties by name, code, ЄДРПОУ/ІПН or phone. Read only.
+        Returns [{code, name, edrpou, inn, comment, uuid}]. The phone is kept by create() inside Комментарий
+        ('Phone: ...'), so phone queries (>= 7 digits) also scan comments that contain 'Phone:' (up to 2000 rows)."""
+        s_q = (s_queryIn or "").strip()
+        if not s_q:
+            raise ValidationError("Порожній пошуковий запит.")
+        n_limit = clamp_limit(n_limitIn, 20)
+        s_like = "%" + re.sub(r"[%_\[\]~]", " ", s_q) + "%"
+        s_cols = ("Код AS Code, Наименование AS Name, КодПоЕДРПОУ AS Edrpou, ИНН AS Inn, "
+                  "Комментарий AS Comment, Ссылка AS uuidRef")
+        l_rows = self.c_connection.query_rows(
+            f"SELECT TOP {n_limit} {s_cols} FROM Справочник.Контрагенты WHERE ЭтоГруппа = ЛОЖЬ AND ПометкаУдаления = ЛОЖЬ AND ("
+            f'Наименование ПОДОБНО &Q СПЕЦСИМВОЛ "~" ИЛИ Код = &Raw ИЛИ КодПоЕДРПОУ = &Raw ИЛИ ИНН = &Raw '
+            f'ИЛИ Комментарий ПОДОБНО &Q СПЕЦСИМВОЛ "~") ORDER BY Наименование',
+            {"Q": s_like, "Raw": s_q}, n_limit)
+        s_digits = re.sub(r"\D", "", s_q)
+        if len(s_digits) >= 7 and len(l_rows) < n_limit:
+            l_seen = {r["uuidRef"] for r in l_rows}
+            for r in self.c_connection.query_rows(
+                    f'SELECT TOP 2000 {s_cols} FROM Справочник.Контрагенты WHERE ЭтоГруппа = ЛОЖЬ AND ПометкаУдаления = ЛОЖЬ '
+                    f'AND Комментарий ПОДОБНО "%Phone:%"', None, 2000):
+                if r["uuidRef"] not in l_seen and s_digits[-9:] in re.sub(r"\D", "", r["Comment"] or ""):
+                    l_rows.append(r)
+                    if len(l_rows) >= n_limit:
+                        break
+        return [{"code": r["Code"], "name": r["Name"], "edrpou": r["Edrpou"], "inn": r["Inn"],
+                 "comment": r["Comment"], "uuid": r["uuidRef"]} for r in l_rows]

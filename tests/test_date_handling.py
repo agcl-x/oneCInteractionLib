@@ -2,6 +2,7 @@ import sys
 import os
 from datetime import datetime, timezone
 import pytz
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'src')))
 
@@ -26,8 +27,8 @@ def test_order_date_preparation():
     assert com_dt.tzinfo == timezone.utc
 
     # 2. Test COM marshaling with ADODB Recordset (simulates pywin32 VT_DATE transmission)
-    import win32com.client
-    rs = win32com.client.Dispatch('ADODB.Recordset')
+    win32com = pytest.importorskip("win32com.client")  # COM marshalling part runs on Windows only
+    rs = win32com.Dispatch('ADODB.Recordset')
     rs.Fields.Append('dt', 7) # 7 = adDate (VT_DATE)
     rs.Open()
     rs.AddNew()

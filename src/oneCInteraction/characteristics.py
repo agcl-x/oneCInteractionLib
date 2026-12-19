@@ -123,3 +123,29 @@ class CharacteristicsManager:
                 log_sys(f"Error batch fetching characteristics: {e}", 1)
 
         return d_charProps
+
+    def list_for_product(self, s_articleIn: str) -> list:
+        """Characteristics of a product with their (property, value) pairs: [{'code','name','uuid','properties':[{'name','value'}]}].
+        Owner may be the product or its ВидНоменклатуры (not verified for this base, so both are searched)."""
+        with self.c_connection.lock:
+            return self.for_ref(self.c_connection.nomenclature._product_ref(s_articleIn))
+
+    def for_ref(self, c_prodRefIn) -> list:
+        c_conn, d_params, s_owner = self.c_connection, {"P": c_prodRefIn}, "Х.Владелец = &P"
+        try:
+            c_kind = c_prodRefIn.ВидНоменклатуры
+            if c_kind is not None and not c_kind.IsEmpty():
+                d_params["K"], s_owner = c_kind, "(Х.Владелец = &P OR Х.Владелец = &K)"
+        except Exception:
+            pass  # no kind readable: product owner only
+        l_rows = c_conn.query_rows(
+            "SELECT Х.Код AS Code, Х.Наименование AS Name, Х.Ссылка AS uuidRef, З.Свойство.Наименование AS PropName, "
+            "PRESENTATION(З.Значение) AS ValName FROM Справочник.ХарактеристикиНоменклатуры AS Х "
+            "LEFT JOIN РегистрСведений.ЗначенияСвойствОбъектов AS З ON З.Объект = Х.Ссылка "
+            f"WHERE Х.ПометкаУдаления = ЛОЖЬ AND {s_owner}", d_params, 5000)
+        d_out = {}
+        for r in l_rows:
+            d = d_out.setdefault(r.get("uuidRef", ""), {"code": r.get("Code", ""), "name": r.get("Name", ""), "uuid": r.get("uuidRef", ""), "properties": []})
+            if r.get("PropName"):
+                d["properties"].append({"name": r["PropName"], "value": r.get("ValName", "")})
+        return list(d_out.values())

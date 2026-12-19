@@ -3,7 +3,11 @@ import glob
 import hashlib
 from datetime import datetime, timezone
 from .log import log_sys
+from .errors import OneCError, NotFoundError, ValidationError
+from ._compat import legacy_result
+from ._com import clamp_limit, escape_like
 from . import structures
+from .nomenclature_write import NomenclatureWriteMixin
 
 def _parse_1c_date(dt_val) -> datetime | None:
     if not dt_val:
@@ -78,7 +82,7 @@ def sort_product_images(l_images: list) -> list:
 
     return ([main_img] if main_img else []) + remaining
 
-class NomenclatureManager:
+class NomenclatureManager(NomenclatureWriteMixin):
     def __init__(self, c_connectionIn):
         self.c_connection = c_connectionIn
 
@@ -86,15 +90,13 @@ class NomenclatureManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
+    @legacy_result(lambda: None)
     def get(self, s_articleIn: str = "", s_nameIn: str = "", s_codeIn: str = "") -> structures.Nomenclature | None:
         """Retrieves details of a single Nomenclature item by its article, name, or code."""
-        if not self.c_v8:
-            log_sys("Failed to get Nomenclature: No connection to 1C. Returning None", 1)
-            return None
+        self.c_connection.require_c_v8()
 
         if len(s_articleIn) == 0 and len(s_nameIn) == 0 and len(s_codeIn) == 0:
-            log_sys("Failed to get Nomenclature: No search criteria provided. Returning None", 1)
-            return None
+            raise ValidationError("Failed to get Nomenclature: No search criteria provided")
 
         try:
             log_sys(f"Trying to get Nomenclature (article: '{s_articleIn}', name: '{s_nameIn}', code: '{s_codeIn}')...")
@@ -127,8 +129,7 @@ class NomenclatureManager:
 
             c_result = c_query.Execute()
             if c_result is None or c_result.IsEmpty():
-                log_sys(f"Nomenclature (article: '{s_articleIn}', name: '{s_nameIn}', code: '{s_codeIn}') not found. Returning None", 1)
-                return None
+                raise NotFoundError(f"Nomenclature (article: '{s_articleIn}', name: '{s_nameIn}', code: '{s_codeIn}') not found")
 
             c_selection = c_result.Select()
             c_selection.Next()
@@ -150,19 +151,20 @@ class NomenclatureManager:
                 self.c_v8.String(c_selection.Code),
                 s_parent_uuidIn=s_parent_uuid
             )
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in NomenclatureManager.get: {e}", 1)
-            return None
+            raise OneCError(f"Error in NomenclatureManager.get: {e}") from e
 
-    def search(self, s_queryIn: str, s_searchByIn: str = "all") -> list:
-        """Searches for Nomenclature items by a query string matching name, article, code, or all."""
-        if not self.c_v8:
-            log_sys("Failed to search Nomenclature: No connection to 1C. Returning empty list", 1)
-            return []
+    @legacy_result(lambda: [])
+    def search(self, s_queryIn: str, s_searchByIn: str = "all", n_limitIn: int = None) -> list:
+        """Searches for Nomenclature items by a query string matching name, article, code, or all.
+        n_limitIn caps the number of products read from 1C (ПЕРВЫЕ n) before prices, stock, characteristics
+        and images are loaded; None keeps the pre-1.6 behaviour (no cap). %, _ and [ ] in the query are literal."""
+        self.c_connection.require_c_v8()
 
         if not s_queryIn or not s_queryIn.strip():
-            log_sys("Failed to search Nomenclature: Empty search query. Returning empty list", 1)
-            return []
+            raise ValidationError("Failed to search Nomenclature: Empty search query")
 
         try:
             s_query_stripped = s_queryIn.strip()
@@ -172,16 +174,17 @@ class NomenclatureManager:
             
             s_search_by = s_searchByIn.lower().strip()
             if s_search_by == "name":
-                s_where = "Наименование ПОДОБНО &SearchPattern"
+                s_where = 'Наименование ПОДОБНО &SearchPattern СПЕЦСИМВОЛ "~"'
             elif s_search_by == "article":
-                s_where = "Артикул ПОДОБНО &SearchPattern"
+                s_where = 'Артикул ПОДОБНО &SearchPattern СПЕЦСИМВОЛ "~"'
             elif s_search_by == "code":
-                s_where = "Код ПОДОБНО &SearchPattern"
+                s_where = 'Код ПОДОБНО &SearchPattern СПЕЦСИМВОЛ "~"'
             else:
-                s_where = "(Наименование ПОДОБНО &SearchPattern OR Артикул ПОДОБНО &SearchPattern OR Код ПОДОБНО &SearchPattern)"
+                s_where = '(Наименование ПОДОБНО &SearchPattern СПЕЦСИМВОЛ "~" OR Артикул ПОДОБНО &SearchPattern СПЕЦСИМВОЛ "~" OR Код ПОДОБНО &SearchPattern СПЕЦСИМВОЛ "~")'
 
+            s_top = f"TOP {clamp_limit(n_limitIn)} " if n_limitIn is not None else ""
             c_query.Text = f"""
-                SELECT Ссылка AS Ref,
+                SELECT {s_top}Ссылка AS Ref,
                        Наименование AS Name,
                        Код AS Code,
                        Артикул AS Article,
@@ -194,7 +197,7 @@ class NomenclatureManager:
                   AND ЭтоГруппа = ЛОЖЬ 
                   AND ПометкаУдаления = ЛОЖЬ
             """
-            c_query.SetParameter("SearchPattern", f"%{s_query_stripped}%")
+            c_query.SetParameter("SearchPattern", f"%{escape_like(s_query_stripped)}%")
 
             c_result = c_query.Execute()
             if c_result is None or c_result.IsEmpty():
@@ -295,9 +298,10 @@ class NomenclatureManager:
 
             log_sys(f"Successfully processed {len(l_nomenclatures)} items in search mode.")
             return l_nomenclatures
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in NomenclatureManager.search (batch): {e}", 1)
-            return []
+            raise OneCError(f"Error in NomenclatureManager.search (batch): {e}") from e
 
     def _fetch_batch_properties(self, l_productRefsIn: list) -> dict:
         """Batch fetches properties and values for a list of product references."""
@@ -814,11 +818,10 @@ class NomenclatureManager:
             l_propertiesIn=l_properties
         )
 
+    @legacy_result(lambda: [])
     def get_images(self, c_productObjIn, s_imageDirIn: str = None) -> list:
         """Downloads images associated with a Nomenclature object from 1C to local disk."""
-        if not self.c_v8:
-            log_sys("Failed to get images: No connection to 1C.", 1)
-            return []
+        self.c_connection.require_c_v8()
 
         if s_imageDirIn is None:
             s_imageDirIn = "data/images"
@@ -921,8 +924,7 @@ class NomenclatureManager:
 
         s_cleanProductUuid = str(getattr(c_productObjIn, 's_uuid', '')).replace('{', '').replace('}', '').replace('-', '')
         if not s_cleanProductUuid:
-            log_sys(f"Cannot save images: product '{getattr(c_productObjIn, 's_name', getattr(c_productObjIn, 's_code', '?'))}' has no UUID.", 1)
-            return []
+            raise ValidationError(f"Cannot save images: product '{getattr(c_productObjIn, 's_name', getattr(c_productObjIn, 's_code', '?'))}' has no UUID.")
 
         for idx, img_info in enumerate(l_imageUuids):
             if isinstance(img_info, dict):
@@ -985,11 +987,10 @@ class NomenclatureManager:
         log_sys(f"Images retrieval completed for {c_productObjIn.s_code}: retrieved {len(l_savedFilenames)} images.")
         return l_savedFilenames
 
+    @legacy_result(lambda: [])
     def get_by_group(self, c_groupRefIn) -> list:
         """Retrieves and processes all Nomenclature items under a given group reference using batching."""
-        if not self.c_v8:
-            log_sys("Failed to get Nomenclatures: No connection to 1C.", 1)
-            return []
+        self.c_connection.require_c_v8()
 
         try:
             s_gName = self.c_v8.String(c_groupRefIn)
@@ -1115,18 +1116,18 @@ class NomenclatureManager:
 
             log_sys(f"Successfully processed {len(l_nomenclatures)} items in batch mode.")
             return l_nomenclatures
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in getNomenclaturesByGroup (batch): {e}", 1)
-            return []
+            raise OneCError(f"Error in getNomenclaturesByGroup (batch): {e}") from e
 
+    @legacy_result(lambda: [])
     def get_by_category(self, c_categoryIn) -> list:
         """Retrieves and processes all Nomenclature items belonging to a given category.
 
         c_categoryIn can be a COM reference object or a string representing the category name.
         """
-        if not self.c_v8:
-            log_sys("Failed to get Nomenclatures by category: No connection to 1C.", 1)
-            return []
+        self.c_connection.require_c_v8()
 
         try:
             if isinstance(c_categoryIn, str):
@@ -1140,8 +1141,7 @@ class NomenclatureManager:
                 c_queryCat.SetParameter("Name", c_categoryIn)
                 c_resCat = c_queryCat.Execute()
                 if c_resCat.IsEmpty():
-                    log_sys(f"Category '{c_categoryIn}' not found in Справочник.КатегорииОбъектов. Returning empty list.", 1)
-                    return []
+                    raise NotFoundError(f"Category '{c_categoryIn}' not found in Справочник.КатегорииОбъектов")
                 c_selCat = c_resCat.Select()
                 c_selCat.Next()
                 c_categoryRef = c_selCat.Ref
@@ -1275,6 +1275,7 @@ class NomenclatureManager:
             log_sys(f"Successfully processed {len(l_nomenclatures)} items in batch mode.")
             return l_nomenclatures
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in getNomenclaturesByCategory (batch): {e}", 1)
-            return []
+            raise OneCError(f"Error in getNomenclaturesByCategory (batch): {e}") from e

@@ -1,6 +1,35 @@
-from datetime import datetime
+from dataclasses import dataclass, field, asdict
+from datetime import date, datetime
 
-class Nomenclature:
+
+def _plain(c_valueIn):
+    """JSON-safe copy of a DTO value: DTOs -> to_dict(), dates -> ISO strings, containers recursively.
+    COM objects (anything else that is not a basic type) are dropped as None."""
+    if c_valueIn is None or isinstance(c_valueIn, (bool, int, float, str)):
+        return c_valueIn
+    if isinstance(c_valueIn, (datetime, date)):
+        return c_valueIn.isoformat()
+    if hasattr(c_valueIn, "to_dict"):
+        return c_valueIn.to_dict()
+    if isinstance(c_valueIn, dict):
+        return {str(k): _plain(v) for k, v in c_valueIn.items()}
+    if isinstance(c_valueIn, (list, tuple, set)):
+        return [_plain(v) for v in c_valueIn]
+    return None
+
+
+class _DTO:
+    """to_dict() with clean field names (no s_/c_/l_ prefixes). _FIELDS maps clean name -> attribute.
+    COM references (c_ref) are never exported."""
+    _FIELDS = ()
+
+    def to_dict(self) -> dict:
+        return {s_key: _plain(getattr(self, s_attr, None)) for s_key, s_attr in self._FIELDS}
+
+
+class Nomenclature(_DTO):
+    _FIELDS = (('name', 's_name'), ('article', 's_article'), ('code', 's_code'), ('uuid', 's_uuid'), ('description', 's_description'), ('full_name', 's_full_name'), ('unit', 's_unit'), ('parent_uuid', 's_parent_uuid'), ('group_name', 's_group_name'), ('kind', 's_kind'), ('vat_rate', 's_vat_rate'), ('category', 's_category'), ('varieties', 'l_variety'), ('images', 'l_images'), ('last_arrival', 'dt_last_arrival'), ('properties', 'l_properties'))
+
     def __init__(
         self,
         s_nameIn: str,
@@ -13,8 +42,20 @@ class Nomenclature:
         s_codeIn: str = "",
         l_imagesIn: list = None,
         dt_last_arrivalIn: datetime = None,
-        l_propertiesIn: list = None
+        l_propertiesIn: list = None,
+        s_full_nameIn: str = "",
+        s_group_nameIn: str = "",
+        s_kindIn: str = "",
+        s_vat_rateIn: str = "",
+        s_categoryIn: str = ""
     ):
+        # s_full_name/s_group_name/s_kind/s_vat_rate/s_category are used by NomenclatureManager.create();
+        # the group is taken from s_parent_uuid first, then from s_group_name.
+        self.s_full_name = s_full_nameIn
+        self.s_group_name = s_group_nameIn
+        self.s_kind = s_kindIn
+        self.s_vat_rate = s_vat_rateIn
+        self.s_category = s_categoryIn
         self.s_name = s_nameIn
         self.s_article = s_articleIn
         self.s_description = s_descriptionIn
@@ -27,7 +68,9 @@ class Nomenclature:
         self.dt_last_arrival = dt_last_arrivalIn
         self.l_properties = l_propertiesIn if l_propertiesIn is not None else []
 
-class Price:
+class Price(_DTO):
+    _FIELDS = (('value', 'n_value'), ('assigned', 'dt_assigned'), ('type', 's_type'))
+
     def __init__(self, n_value: float, dt_assigned: datetime = None, s_type: str = ""):
         self.n_value = float(n_value)
         self.dt_assigned = dt_assigned  # datetime object
@@ -37,7 +80,9 @@ class Price:
         s_date = self.dt_assigned.strftime("%d.%m.%Y") if self.dt_assigned else "None"
         return f"Price({self.n_value}, date={s_date}, type='{self.s_type}')"
 
-class Variety:
+class Variety(_DTO):
+    _FIELDS = (('char_uuid', 's_char_uuid'), ('characteristics', 'l_characteristics'), ('price_retail', 'c_priceRetail'), ('price_opt', 'c_priceOpt'), ('price_purchase', 'c_pricePurchase'), ('count', 'd_count'))
+
     def __init__(
         self,
         c_priceRetailIn: Price,
@@ -54,12 +99,16 @@ class Variety:
         self.l_characteristics = l_characteristicsIn
         self.s_char_uuid = s_char_uuidIn
 
-class Characteristic:
+class Characteristic(_DTO):
+    _FIELDS = (('name', 's_name'), ('value', 's_value'))
+
     def __init__(self, s_nameIn: str, s_valueIn: str):
         self.s_name = s_nameIn
         self.s_value = s_valueIn
 
-class Property:
+class Property(_DTO):
+    _FIELDS = (('name', 's_name'), ('value', 's_value'))
+
     def __init__(self, s_nameIn: str, s_valueIn: str):
         self.s_name = s_nameIn
         self.s_value = s_valueIn
@@ -67,7 +116,9 @@ class Property:
     def __repr__(self):
         return f"Property(name='{self.s_name}', value='{self.s_value}')"
 
-class Group:
+class Group(_DTO):
+    _FIELDS = (('name', 's_name'), ('code', 's_code'), ('uuid', 's_uuid'), ('sub_groups', 'l_subGroups'), ('nomenclatures', 'l_nomenclatures'))
+
     def __init__(
         self,
         s_groupNameIn: str,
@@ -84,7 +135,9 @@ class Group:
         self.s_code = s_codeIn
         self.s_uuid = s_uuidIn
 
-class Category:
+class Category(_DTO):
+    _FIELDS = (('name', 's_name'), ('code', 's_code'), ('uuid', 's_uuid'), ('nomenclatures', 'l_nomenclatures'))
+
     def __init__(
         self,
         s_categoryNameIn: str,
@@ -99,7 +152,9 @@ class Category:
         self.s_code = s_codeIn
         self.s_uuid = s_uuidIn
 
-class Customer:
+class Customer(_DTO):
+    _FIELDS = (('id', 's_customerId'), ('name', 's_customerName'), ('surname', 's_customerSurname'), ('patronymic', 's_customerPatronymic'), ('phone', 's_customerPhone'), ('address', 's_customerAddress'), ('code', 's_customerCode'), ('role', 's_role'))
+
     def __init__(
         self,
         s_customerIdIn: str,
@@ -120,7 +175,9 @@ class Customer:
         self.s_customerCode = s_customerCodeIn
         self.s_role = s_roleIn
 
-class OrderItem:
+class OrderItem(_DTO):
+    _FIELDS = (('product_code', 's_productCode'), ('product_name', 's_productName'), ('count', 'n_productCount'), ('variety', 'c_variety'))
+
     def __init__(
         self,
         s_productCodeIn: str,
@@ -134,7 +191,9 @@ class OrderItem:
         self.s_productName = s_productNameIn
 
 
-class Order:
+class Order(_DTO):
+    _FIELDS = (('number', 'n_orderCode'), ('uuid', 's_uuid'), ('date', 'dt_date'), ('date_text', 's_date'), ('customer', 'c_orderCustomer'), ('items', 'l_orderItemsList'), ('price_type', 's_price_type'), ('comment', 's_comment'), ('ttn', 's_TTN'), ('status', 's_status'))
+
     def __init__(
         self,
         c_orderCustomerIn: Customer = None,
@@ -157,7 +216,9 @@ class Order:
         self.s_uuid = s_uuidIn
 
 
-class DiscountGroup:
+class DiscountGroup(_DTO):
+    _FIELDS = (('name', 's_name'), ('document_number', 's_document_number'), ('discount_type_code', 's_discount_type_code'), ('discount_percent', 'n_discount_percent'), ('nomenclatures', 'l_nomenclatures'))
+
     def __init__(
         self,
         s_nameIn: str,
@@ -172,3 +233,24 @@ class DiscountGroup:
         self.n_discount_percent = float(n_discount_percentIn)
         self.l_nomenclatures = l_nomenclaturesIn
 
+
+@dataclass
+class WriteResult:
+    """Outcome of a write method (or its dry run). JSON-friendly via to_dict()."""
+    s_action: str
+    b_dry_run: bool = False
+    d_fields: dict = field(default_factory=dict)      # what is/would be written (or diff {field: {"was", "now"}})
+    d_resolved: dict = field(default_factory=dict)    # found 1C objects: {what: presentation/uuid}
+    l_errors: list = field(default_factory=list)      # validation errors (dry run returns them, a real run raises)
+    l_warnings: list = field(default_factory=list)
+    s_uuid: str = ""
+    s_code: str = ""
+    s_number: str = ""
+    b_posted: bool = False
+
+    @property
+    def b_ok(self) -> bool:
+        return not self.l_errors
+
+    def to_dict(self) -> dict:
+        return asdict(self)

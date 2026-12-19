@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 from .log import log_sys
+from .errors import OneCError, NotFoundError, ValidationError
+from ._compat import legacy_result
 from . import structures
 
 class DiscountsManager:
@@ -10,13 +12,12 @@ class DiscountsManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
+    @legacy_result(lambda: [])
     def get_active_groups(self, s_discount_type_codeIn: str = None) -> list:
         """Retrieves and groups active nomenclature discounts into DiscountGroup structures.
         If s_discount_type_codeIn is specified, only returns groups matching that discount type code.
         """
-        if not self.c_v8:
-            log_sys("Failed to get active discount groups: No connection to 1C.", 1)
-            return []
+        self.c_connection.require_c_v8()
 
         try:
             if s_discount_type_codeIn is not None:
@@ -112,6 +113,7 @@ class DiscountsManager:
             log_sys(f"Successfully retrieved {len(l_discount_groups)} active discount groups.")
             return l_discount_groups
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in DiscountsManager.get_active_groups: {e}", 1)
-            return []
+            raise OneCError(f"Error in DiscountsManager.get_active_groups: {e}") from e

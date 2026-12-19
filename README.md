@@ -15,7 +15,7 @@ A modular Python library for interacting with «1C:Enterprise» databases via a 
 
 ## Installation
 
-This library requires a Windows operating system with the 1C:Enterprise 8.3 platform installed and the `pywin32` package.
+This library requires Python 3.10+ and a Windows operating system with the 1C:Enterprise 8.3 platform installed and the `pywin32` package.
 
 Install the package:
 ```bash
@@ -196,8 +196,8 @@ Defined in [nomenclature.py](file:///c:/Users/agcl/PycharmProjects/oneCInteracti
 
 - `get(s_articleIn: str = "", s_nameIn: str = "", s_codeIn: str = "") -> Nomenclature | None`
   Searches for and returns a product by its article, name, or code. Fetches retail, wholesale, and purchase prices, stock balances by warehouses, characteristics, and the parent group's UUID (`s_parent_uuid`).
-- `search(s_queryIn: str, s_searchByIn: str = "all") -> list`
-  Searches for nomenclature items by a query string matching the name, article, code, or all of them. Returns a list of `Nomenclature` objects (without full detailed price/stock breakdown, but containing basic fields).
+- `search(s_queryIn: str, s_searchByIn: str = "all", n_limitIn: int = None) -> list`
+  Searches for nomenclature items by a query string matching the name, article, code, or all of them. Returns a list of `Nomenclature` objects (without full detailed price/stock breakdown, but containing basic fields). `n_limitIn` caps the rows read from 1C; `%`, `_`, `[` in the query are matched literally.
 - `get_images(c_productObjIn: Nomenclature, s_imageDirIn: str = None) -> list`
   Downloads all attached images for a product from 1C. Saves them in the specified directory `s_imageDirIn` (defaults to `data/images`). Returns a list of the saved filenames (e.g., `["[uuid]_0.jpg"]`).
 - `get_by_group(c_groupRefIn) -> list`
@@ -289,8 +289,19 @@ Defined in [properties.py](file:///c:/Users/agcl/PycharmProjects/oneCInteraction
 
 - `write(self, c_productIn, s_propertyNameOrCodeIn: str, s_propertyValueIn: str) -> bool`
   Writes or updates a single property value for a product (Nomenclature item).
-- `write_batch(self, c_productIn, l_propertiesIn: list, b_forceIn: bool = False) -> list`
-  Writes/updates multiple properties for a product using a single 1C RecordSet. `l_propertiesIn` can be a list of `Property` objects or dicts `{"name": "...", "value": "..."}`.
+- `write_batch(self, c_productIn, l_propertiesIn, b_forceIn=False, b_createMissingIn=None, b_dryRunIn=False)`
+  Writes/updates multiple properties for a product through one RecordSet. `l_propertiesIn`: `Property` objects or dicts `{"name", "value"}`.
+  Properties and values are found exactly, then through `norm()` (case, NBSP/zero-width, Latin/Cyrillic look-alikes, `ё`, apostrophes, `42.0`/`42,0` -> `42`); the spelling already in 1C is written.
+  Everything is resolved **before** anything is written, so one missing item aborts the whole call.
+  - `b_createMissingIn=False`: a missing property/value raises `ValidationError` (Ukrainian text: property, entered value, 3-5 closest existing ones). Nothing is written.
+  - `b_createMissingIn=True`: missing items are created; the result lists them in `d_fields["created"]` = `[{"kind": "property"|"value", "name", "value"}]`.
+  - `b_createMissingIn=None` (default, legacy for the site gateway): creates like before and returns a plain list `[{"name", "value"}]`. Any bool returns a `WriteResult` (`d_fields["properties"]`, `d_fields["created"]`).
+  - `b_dryRunIn=True`: `WriteResult` with `d_resolved["properties"]` (found), `d_fields` (to be written / created), `l_errors` (missing, with suggestions). Allowed in `read_only`; real runs raise `ReadOnlyError`.
+  - The value type comes from the property's `ТипЗначения`: catalog (`ЗначенияСвойствОбъектов`) -> lookup as above; `Число`/`Строка`/`Дата`/`Булево` -> a typed value is written, the catalog is untouched, an unparsable value is a `ValidationError`.
+- `resolve(s_nameIn, s_valueIn) -> dict` - read only "check before create": `{"property": {"found", "name", "suggestions"}, "value": {"found", "name", "suggestions", "value_type"}}`.
+  Example: `resolve("колiр", "чорний")` -> property `Колір` found, value `Чорний` found (`catalog`).
+- `list_values(s_propertyNameIn, n_limitIn=200) -> list` - allowed values: living catalog values of the property, or for non-catalog properties the values really used in `РегистрСведений.ЗначенияСвойствОбъектов`.
+- `list_definitions_for(s_productArticleIn="") -> list` - `get_all_definitions()` limited to general properties and those assigned to the product's group chain.
 - `get_assigned_properties(self, c_productIn) -> list`
   Returns a list of `Property` objects assigned to the specified product.
 - `delete(self, c_productIn, s_propertyNameOrCodeIn: str) -> bool`
@@ -307,6 +318,75 @@ All actions are logged automatically. The library resolves the root directory of
 - `log_sys(message, errorFlag = 0)` — The main logging utility. If `errorFlag=1`, prepends an `[ERROR]` tag.
 
 ---
+
+## Upgrading to 1.6
+
+1.6 keeps every 1.5.x call working. Two things print warnings now, because they change in 2.0:
+
+1. **Writing on a read-only connection.** `read_only=True` is the default. Legacy writers (`orders.push`, `customers.create`,
+   `orders.create_or_post_*`, ...) still write but emit `ReadOnlyWarning`. Projects that write to 1C should connect with
+   `Connection(..., read_only=False)` (also `create_file(..., read_only=False)` / `create_server(..., read_only=False)`).
+2. **Empty values instead of errors.** Legacy getters return `None` / `[]` / `""` / `False` on failure and emit
+   `DeprecationWarning`. Try `Connection(..., legacy_errors=False)` to get the 2.0 behaviour now:
+   `NotFoundError` (nothing with this code/name), `ValidationError` (bad input), `OneCError` (no connection, COM failure).
+
+Pin `oneCInteraction>=1.6,<2` until you have migrated. Every DTO has `to_dict()` with clean names
+(`price_retail`, `price_opt`, `price_purchase`, `count`, ...), see `CHANGELOG.md`.
+
+## Safe modes and the MCP-oriented managers
+
+### Modes: `read_only`, `dry_run`, `post`
+- `Connection(..., read_only=True)` is the default. Every **new** write method (`nomenclature.create/update/add_variety/set_prices/attach_image`,
+  `groups.create`, `documents.create_*/post/unpost`) raises `ReadOnlyError` before the first call to 1C. Pass `read_only=False` to allow writing.
+  Legacy methods used by the site gateway (`orders.push`, `customers.create`, `create_or_post_*`) only warn (`ReadOnlyWarning`) in 1.6 and raise in 2.0 (`properties.write/write_batch` ARE guarded now: they raise `ReadOnlyError` in `read_only` mode; `delete` is not), so existing integrations keep working.
+- `b_dryRunIn=True` never writes. It resolves everything it can (counterparty, contract, products, warehouse, prices, units...) and returns a `WriteResult`
+  (`d_fields`, `d_resolved`, `l_errors`, `l_warnings`, `to_dict()`). Dry runs are allowed in `read_only` mode. A real run raises `ValidationError` with the same messages.
+- `b_postIn=False` (default) saves documents **unposted**. With `b_postIn=True` a failed posting falls back to a plain save and a warning in `l_warnings`.
+  `orders.push(..., b_postIn=True)`, `create_or_post_realization(..., b_postIn=True)` and `create_or_post_invoice(..., b_postIn=True)` got the parameter with the legacy default.
+- No method deletes anything.
+
+### Errors (`oneCInteraction.errors`)
+`OneCError` (base: COM failure, no connection) -> `ReadOnlyError`, `NotFoundError`, `ValidationError` (`.l_errors`, `.d_existing`). Messages are in Ukrainian and say what was not found / failed validation.
+
+### Connection lifecycle and threads
+```python
+with Connection.create_file(path, user, pwd, read_only=False) as conn:   # initiate_connection / close_connection
+    print(conn.health_check())      # {'ok': True, 'reconnected': False, 'error': ''}; reconnects once on failure
+```
+COM objects belong to the thread that connected: **use one `Connection` per thread** (a call from another thread raises `OneCError`).
+New managers also take `conn.lock` (an `RLock`) so one connection can be shared by cooperative callers.
+All selections are limited (default 1000 rows, hard cap 10000), use `Query.SetParameter` and return plain JSON-safe values.
+
+### Service methods on `Connection`
+- `describe_metadata(s_kindIn, s_nameIn="")` - `"Справочники" | "Документы" | "РегистрыНакопления" | "РегистрыСведений"` with attributes (registers: dimensions/resources, documents: tabular sections).
+- `get_catalog(s_nameIn)` - `warehouses`, `units`, `price_types`, `nomenclature_kinds`, `vat_rates`, `organizations` -> `[{code, name}]`.
+- `health_check()`, `query_rows(text, params, n_limit)` (helper used by the managers).
+
+### `analytics` (`AnalyticsManager`, read only)
+`sales_report`, `stock_report`, `top_products`, `slow_movers`, `price_history`, `customer_summary`, `documents_list` and the guarded `run_query`
+(only one `ВЫБРАТЬ`; rejects `;`, `ПОМЕСТИТЬ`, `УНИЧТОЖИТЬ`, `УДАЛИТЬ`; forces `ПЕРВЫЕ n` and stops reading after `n_limitIn` rows; values go through `d_paramsIn`).
+Sales use `Продажи` turnovers joined with `ПродажиСебестоимость` by sales document and product (profit = amount - cost). Document type `ЗаказКлиента` is accepted as an alias of `ЗаказПокупателя`.
+
+### Product cards (`nomenclature`, `groups`)
+`create(Nomenclature, b_dryRunIn, b_createMissingPropertiesIn=False)` (new optional fields on `Nomenclature`: `s_full_name`, `s_group_name`, `s_kind`, `s_vat_rate`, `s_category`; unique article is enforced and the error carries the existing product),
+`update(article, {name, full_name, description, article, group, unit, properties})` -> diff `{field: {was, now}}`, `add_variety(article, [{name, value}], prices, b_dryRunIn, b_createMissingValuesIn=False, b_reuseExistingIn=True)`, `set_prices` (document `УстановкаЦенНоменклатуры`, unposted),
+`attach_image`, `suggest_duplicates`, `groups.create`. Units are looked up in `КлассификаторЕдиницИзмерения` by name and never created silently.
+
+Properties/values are never created silently: `create`, `update` and `add_variety` pass `False` to `write_batch` unless `b_createMissingPropertiesIn` / `b_createMissingValuesIn` is True, and check everything *before* the card or characteristic is written (the dry run reports found items and what is missing, with suggestions).
+`add_variety` sorts the pairs by normalised property name, so the order does not matter, and first looks for an existing characteristic of the product with the same (property, value) set (`characteristics.list_for_product(article)` ->
+`[{code, name, uuid, properties: [{name, value}]}]`). If found and `b_reuseExistingIn=True`, it is returned (`s_uuid`, `s_code`, warning "використано наявну", no prices created); with `False` it is an error.
+
+**To verify on a copy of the base (not guessed):** (1) owners of `ХарактеристикиНоменклатуры` - the metadata dump does not list them; `list_for_product` searches `Владелец = товар` OR `= товар.ВидНоменклатуры`
+(check with `connection.describe_metadata("Справочники", "ХарактеристикиНоменклатуры")`); (2) `ТипЗначения` of each real property - `_value_kind` uses `ТипЗначения.ContainsType(TypeOf(...))` through COM and falls back to "catalog" (strictest) if unreadable;
+(3) `PRESENTATION(Значение)` format of numbers/dates in the register, e.g. `run_query("SELECT TOP 20 Свойство.Наименование AS P, PRESENTATION(Значение) AS V FROM РегистрСведений.ЗначенияСвойствОбъектов")`.
+
+### Documents (`documents`, `customers.search`)
+`customers.search(query)` (name, code, ЄДРПОУ, ІПН, phone kept in the comment by `create`), `documents.create_sales_order / create_realization (with or without an order) / create_receipt / create_invoice / create_return`,
+`get`, `post`, `unpost`, `print(type, id, form)` (PDF bytes). Items: `{"article" | "code", "characteristic", "quantity", "price"?, "discount"?}`; a missing price comes from the contract price type (`ЦеныНоменклатуры`).
+Validation: counterparty and contract exist (a customer without a contract gets one, a supplier without one is an error), product exists, quantity > 0, price >= 0, low stock = warning only.
+
+### Tests
+`pip install -e .[dev]` then `python -m pytest` - mocked COM only (`tests/_fakes.py`), no database is touched; runs on Linux and Windows (COM marshalling tests are skipped outside Windows).
 
 ## Usage Example
 

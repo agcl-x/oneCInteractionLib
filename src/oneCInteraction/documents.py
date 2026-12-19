@@ -1,0 +1,462 @@
+"""Document creation/reading/posting: sales order, realization (also without an order), receipt, invoice, return.
+
+Rules for every create_* method:
+  * guard_write first (ReadOnlyError before any call to 1C; dry runs are allowed and write nothing),
+  * all validation problems are collected in WriteResult.l_errors (dry run returns them, a real run raises ValidationError),
+  * documents are only saved unposted unless b_postIn=True (a failed posting falls back to a plain save + warning),
+  * nothing is ever deleted.
+Metadata names come from 'Реквізити_ключових_об'єктів.md'.
+"""
+import re
+from datetime import datetime
+
+from ._com import com_date, to_simple, uuid_of
+from .errors import NotFoundError, OneCError, ValidationError
+from .log import log_sys
+from . import structures
+
+_DOC_TYPES = {
+    "ЗаказКлиента": "ЗаказПокупателя", "ЗаказПокупателя": "ЗаказПокупателя",
+    "РеализацияТоваровУслуг": "РеализацияТоваровУслуг", "ПоступлениеТоваровУслуг": "ПоступлениеТоваровУслуг",
+    "СчетНаОплатуПокупателю": "СчетНаОплатуПокупателю", "ВозвратТоваровОтПокупателя": "ВозвратТоваровОтПокупателя",
+}
+_PRINT_FORMS = {
+    "ЗаказПокупателя": ["ЗаказПокупателя", "Заказ", "СчетЗаказ", "Счет"],
+    "РеализацияТоваровУслуг": ["Накладная", "РасходнаяНакладная", "РеализацияТоваровУслуг"],
+    "СчетНаОплатуПокупателю": ["СчетНаОплатуПокупателю", "СчетЗаказ", "Счет", "СчетНаОплату"],
+    "ПоступлениеТоваровУслуг": ["ПоступлениеТоваровУслуг"],
+    "ВозвратТоваровОтПокупателя": ["ВозвратТоваровОтПокупателя"],
+}
+_MAX_TABLE_ROWS = 1000
+
+
+def _fail(c_planIn: structures.WriteResult) -> structures.WriteResult:
+    if c_planIn.l_errors and not c_planIn.b_dry_run:
+        raise ValidationError("; ".join(c_planIn.l_errors), c_planIn.l_errors)
+    return c_planIn
+
+
+class DocumentsManager:
+    def __init__(self, c_connectionIn):
+        self.c_connection = c_connectionIn
+
+    @property
+    def c_v8(self):
+        return self.c_connection.c_v8
+
+    # ---- lookups -------------------------------------------------------
+    @staticmethod
+    def _doc_name(s_docTypeIn: str) -> str:
+        s_name = _DOC_TYPES.get(s_docTypeIn)
+        if not s_name:
+            raise ValidationError(f"Невідомий тип документа '{s_docTypeIn}'. Допустимі: {', '.join(_DOC_TYPES)}.")
+        return s_name
+
+    def _ref_by_uuid(self, s_docNameIn: str, s_uuidIn: str):
+        """Reference of an existing document by UUID or None (GetRef alone does not prove the document exists)."""
+        try:
+            c_ref = getattr(self.c_v8.Documents, s_docNameIn).GetRef(self.c_v8.NewObject("UUID", s_uuidIn))
+        except Exception:
+            return None
+        return c_ref if self.c_connection.first_ref(f"SELECT TOP 1 Ссылка AS Ref FROM Документ.{s_docNameIn} WHERE Ссылка = &R", {"R": c_ref}) is not None else None
+
+    def _find_doc(self, s_docTypeIn: str, s_idIn: str):
+        """Document reference by UUID or by number (latest first). Raises NotFoundError."""
+        self.c_connection.require_connection()
+        s_name, s_id = self._doc_name(s_docTypeIn), str(s_idIn).strip()
+        c_ref = self._ref_by_uuid(s_name, s_id) if "-" in s_id and len(s_id) in (32, 36) else None
+        if c_ref is None:
+            c_ref = self.c_connection.first_ref(
+                f"SELECT TOP 1 Ссылка AS Ref FROM Документ.{s_name} WHERE Номер = &N ORDER BY Дата DESC", {"N": s_id})
+        if c_ref is None:
+            raise NotFoundError(f"Документ {s_name} '{s_id}' не знайдено.")
+        return c_ref
+
+    def _find_uuid_any_type(self, s_uuidIn: str):
+        for s_name in dict.fromkeys(_DOC_TYPES.values()):
+            c_ref = self._ref_by_uuid(s_name, s_uuidIn)
+            if c_ref is not None:
+                return s_name, c_ref
+        raise NotFoundError(f"Документ з UUID '{s_uuidIn}' не знайдено серед підтримуваних типів.")
+
+    # ---- reading / posting / printing ----------------------------------
+    def get(self, s_docTypeIn: str, s_numberOrUuidIn: str) -> dict:
+        """Full document: {type, uuid, number, date, posted, header{...}, tables{name: [row,...]}} as simple values."""
+        with self.c_connection.lock:
+            c_ref = self._find_doc(s_docTypeIn, s_numberOrUuidIn)
+            c_obj = c_ref.GetObject()
+            c_md = c_obj.Метаданные()
+            f = lambda v: to_simple(self.c_v8, v)
+            d_header = {}
+            for c_attr in c_md.Реквизиты:
+                d_header[str(c_attr.Имя)] = f(getattr(c_obj, str(c_attr.Имя)))
+            d_tables = {}
+            for c_ts in c_md.ТабличныеЧасти:
+                l_names = [str(a.Имя) for a in c_ts.Реквизиты]
+                l_rows = []
+                for c_row in getattr(c_obj, str(c_ts.Имя)):
+                    if len(l_rows) >= _MAX_TABLE_ROWS:
+                        break
+                    l_rows.append({s: f(getattr(c_row, s)) for s in l_names})
+                d_tables[str(c_ts.Имя)] = l_rows
+            return {"type": self._doc_name(s_docTypeIn), "uuid": uuid_of(self.c_v8, c_ref), "number": str(c_obj.Номер),
+                    "date": f(c_obj.Дата), "posted": bool(c_obj.Проведен), "header": d_header, "tables": d_tables}
+
+    def _post_op(self, s_uuidIn: str, b_postIn: bool, b_dryRunIn: bool) -> structures.WriteResult:
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("post" if b_postIn else "unpost", b_dryRunIn)
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            s_name, c_ref = self._find_uuid_any_type(s_uuidIn)
+            c_obj = c_ref.GetObject()
+            c_plan.s_uuid, c_plan.s_number = s_uuidIn, str(c_obj.Номер)
+            c_plan.d_fields = {"type": s_name, "was_posted": bool(c_obj.Проведен), "now_posted": b_postIn}
+            if bool(c_obj.Проведен) == b_postIn:
+                c_plan.l_warnings.append("Документ вже в потрібному стані, нічого не змінено.")
+                c_plan.b_posted = b_postIn
+                return c_plan
+            if not b_dryRunIn:
+                c_mode = self.c_v8.DocumentWriteMode.Posting if b_postIn else self.c_v8.DocumentWriteMode.UndoPosting
+                self.c_connection.com_write(c_obj, f"документ {s_name} №{c_plan.s_number}", c_mode)
+            c_plan.b_posted = b_postIn
+        return c_plan
+
+    def post(self, s_uuidIn: str, b_dryRunIn: bool = False) -> structures.WriteResult:
+        """Posts an existing document (blocked by read_only)."""
+        return self._post_op(s_uuidIn, True, b_dryRunIn)
+
+    def unpost(self, s_uuidIn: str, b_dryRunIn: bool = False) -> structures.WriteResult:
+        """Cancels posting of a document (blocked by read_only). The document itself stays."""
+        return self._post_op(s_uuidIn, False, b_dryRunIn)
+
+    def print(self, s_docTypeIn: str, s_idIn: str, s_formIn: str = "") -> bytes:
+        """PDF bytes of the printed form (s_formIn = template name; default forms per document type)."""
+        with self.c_connection.lock:
+            c_ref = self._find_doc(s_docTypeIn, s_idIn)
+            l_forms = ([s_formIn] if s_formIn else []) + _PRINT_FORMS.get(self._doc_name(s_docTypeIn), [])
+            c_pdf = self.c_connection.orders._print_document_object(c_ref.GetObject(), l_forms)
+        if not c_pdf:
+            raise OneCError(f"Не вдалося сформувати PDF для {s_docTypeIn} '{s_idIn}' (форми: {', '.join(l_forms)}).")
+        return c_pdf
+
+    # ---- shared validation ---------------------------------------------
+    def _org(self, c_planIn):
+        s_code = self.c_connection.s_organisation_code
+        if not s_code:
+            c_planIn.l_errors.append("Не задано код організації (Connection.s_organisation_code).")
+            return None
+        return self._try(c_planIn, lambda: self.c_connection.find_ref("Организации", s_codeIn=s_code, s_whatIn="Організацію"))
+
+    @staticmethod
+    def _try(c_planIn, fn):
+        try:
+            return fn()
+        except NotFoundError as e:
+            c_planIn.l_errors.append(str(e))
+            return None
+
+    def _party(self, c_planIn, s_codeIn: str, b_supplierIn: bool):
+        """Counterparty + its main contract. A customer without a contract gets one (real run) like orders.push does;
+        a supplier without a contract is an error (no purchase contract is invented)."""
+        s_role = "постачальника" if b_supplierIn else "контрагента"
+        c_ref = self._try(c_planIn, lambda: self.c_connection.find_ref("Контрагенты", s_codeIn=s_codeIn, s_whatIn=s_role.capitalize()))
+        if c_ref is None:
+            return None, None
+        c_planIn.d_resolved["counteragent"] = str(self.c_v8.String(c_ref))
+        if c_ref.ОсновнойДоговорКонтрагента.IsEmpty():
+            if b_supplierIn:
+                c_planIn.l_errors.append(f"У постачальника '{s_codeIn}' немає основного договору.")
+                return c_ref, None
+            if c_planIn.b_dry_run:
+                c_planIn.l_warnings.append("У контрагента немає договору: його буде створено автоматично.")
+                return c_ref, None
+            self.c_connection.customers.ensure_default_contract(c_ref)
+            if c_ref.ОсновнойДоговорКонтрагента.IsEmpty():
+                c_planIn.l_errors.append(f"Не вдалося створити договір для контрагента '{s_codeIn}'.")
+                return c_ref, None
+        return c_ref, c_ref.ОсновнойДоговорКонтрагента
+
+    def _items(self, c_planIn, l_itemsIn: list, c_whRefIn, c_priceTypeIn, dt_in, b_priceRequiredIn: bool, b_discountOkIn: bool = True) -> list:
+        """Validates and resolves items: {article|code, characteristic, quantity, price, discount}. Missing price is taken
+        from the price type (ЦеныНоменклатуры, latest). Low stock is a warning, not an error."""
+        l_out = []
+        if not l_itemsIn:
+            c_planIn.l_errors.append("Список позицій порожній.")
+        for i, d in enumerate(l_itemsIn or [], 1):
+            s_pos = f"Позиція {i}"
+            s_art, s_code = str(d.get("article", "") or "").strip(), str(d.get("code", "") or "").strip()
+            if not s_art and not s_code:
+                c_planIn.l_errors.append(f"{s_pos}: не вказано артикул або код товару.")
+                continue
+            if s_code:
+                c_nom = self._try(c_planIn, lambda: self.c_connection.find_ref("Номенклатура", s_codeIn=s_code, s_whatIn=f"{s_pos}: товар з кодом"))
+            else:
+                c_nom = self.c_connection.first_ref(
+                    "SELECT TOP 1 Ссылка AS Ref FROM Справочник.Номенклатура WHERE Артикул = &A AND ЭтоГруппа = ЛОЖЬ AND ПометкаУдаления = ЛОЖЬ", {"A": s_art})
+                if c_nom is None:
+                    c_planIn.l_errors.append(f"{s_pos}: товар з артикулом '{s_art}' не знайдено.")
+            if c_nom is None:
+                continue
+            try:
+                n_qty = float(d.get("quantity", 0))
+            except (TypeError, ValueError):
+                n_qty = 0.0
+            if n_qty <= 0:
+                c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): кількість має бути більше 0.")
+            c_char = self.c_v8.Catalogs.ХарактеристикиНоменклатуры.EmptyRef()
+            s_char = str(d.get("characteristic", "") or "").strip()
+            if s_char:
+                if "-" in s_char and len(s_char) == 36:
+                    c_char = self._try(c_planIn, lambda: self.c_connection.find_by_uuid("ХарактеристикиНоменклатуры", s_char, "Характеристику")) or c_char
+                else:
+                    c_char = self.c_connection.orders._resolve_characteristic(c_nom, s_char)
+                if c_char.IsEmpty():
+                    c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): характеристику '{s_char}' не знайдено.")
+            n_disc = float(d.get("discount", 0) or 0)
+            if not 0 <= n_disc <= 100 or (n_disc and not b_discountOkIn):
+                c_planIn.l_errors.append(f"{s_pos}: знижка {n_disc}% неприпустима для цього документа.")
+            n_price = d.get("price")
+            if n_price is None and not b_priceRequiredIn and c_priceTypeIn is not None and not c_priceTypeIn.IsEmpty():
+                l_p = self.c_connection.query_rows(
+                    "SELECT Цена AS Price FROM РегистрСведений.ЦеныНоменклатуры.СрезПоследних(&D, ТипЦен = &T И Номенклатура = &N И ХарактеристикаНоменклатуры = &C)",
+                    {"D": dt_in, "T": c_priceTypeIn, "N": c_nom, "C": c_char}, 1)
+                n_price = l_p[0]["Price"] if l_p else None
+            if n_price is None:
+                c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): ціну не вказано і не знайдено у виді цін; вкажіть price.")
+                continue
+            if float(n_price) < 0:
+                c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): ціна від'ємна ({n_price}).")
+            if c_whRefIn is not None:
+                l_stock = self.c_connection.query_rows(
+                    "SELECT ЕСТЬNULL(СУММА(КоличествоОстаток), 0) AS Qty FROM РегистрНакопления.ТоварыНаСкладах.Остатки(, Склад = &W И Номенклатура = &N И ХарактеристикаНоменклатуры = &C)",
+                    {"W": c_whRefIn, "N": c_nom, "C": c_char}, 1)
+                n_have = (l_stock[0]["Qty"] if l_stock else 0) or 0
+                if n_qty > n_have:
+                    c_planIn.l_warnings.append(f"{s_pos} ({s_art or s_code}): на складі {n_have}, потрібно {n_qty}.")
+            l_out.append({"nom": c_nom, "char": c_char, "qty": n_qty, "price": float(n_price), "disc": n_disc,
+                          "name": str(self.c_v8.String(c_nom)), "article": s_art or s_code, "characteristic": s_char})
+        return l_out
+
+    def _vat_percent(self, c_rateIn) -> float:
+        m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", str(self.c_v8.String(c_rateIn)))
+        return float(m.group(1).replace(",", ".")) if m else 0.0
+
+    def _fill_row_sums(self, c_docIn, c_rowIn, n_qtyIn: float, n_priceIn: float, n_discIn: float) -> float:
+        """Sets Сумма/СуммаНДС of a row (VAT from the row rate; best effort, check on a base copy) and returns the row's contribution to the total."""
+        n_sum = round(n_qtyIn * n_priceIn * (1 - n_discIn / 100), 2)
+        c_rowIn.Сумма = n_sum
+        try:
+            if c_docIn.УчитыватьНДС:
+                n_rate = self._vat_percent(c_rowIn.СтавкаНДС)
+                n_vat = round(n_sum * n_rate / (100 + n_rate), 2) if c_docIn.СуммаВключаетНДС else round(n_sum * n_rate / 100, 2)
+                c_rowIn.СуммаНДС = n_vat
+                return n_sum if c_docIn.СуммаВключаетНДС else n_sum + n_vat
+        except Exception as e:
+            log_sys(f"VAT not calculated for a row: {e}", 1)
+        return n_sum
+
+    def _save(self, c_planIn, c_docIn, b_postIn: bool, s_whatIn: str) -> None:
+        c_mode_write = self.c_v8.DocumentWriteMode.Write
+        if b_postIn:
+            try:
+                c_docIn.Write(self.c_v8.DocumentWriteMode.Posting)
+                c_planIn.b_posted = True
+            except Exception as e:
+                c_planIn.l_warnings.append(f"Документ збережено без проведення: {e}")
+        if not c_planIn.b_posted:
+            self.c_connection.com_write(c_docIn, s_whatIn, c_mode_write)
+        c_planIn.s_number = str(c_docIn.Номер)
+        c_planIn.s_uuid = uuid_of(self.c_v8, c_docIn.Ссылка)
+        log_sys(f"{s_whatIn} №{c_planIn.s_number} created (posted={c_planIn.b_posted})")
+
+    def _summary(self, c_planIn, l_itemsIn: list) -> None:
+        c_planIn.d_fields["items"] = [{"article": r["article"], "name": r["name"], "characteristic": r["characteristic"],
+                                       "quantity": r["qty"], "price": r["price"], "discount": r["disc"],
+                                       "sum": round(r["qty"] * r["price"] * (1 - r["disc"] / 100), 2)} for r in l_itemsIn]
+        c_planIn.d_fields["total"] = round(sum(i["sum"] for i in c_planIn.d_fields["items"]), 2)
+
+    # ---- sales-like documents (realization / invoice) and receipt ------
+    def _create_goods_document(self, s_docNameIn: str, s_whatIn: str, s_partyCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list,
+                               b_dryRunIn: bool, b_postIn: bool, b_supplierIn: bool, dt_dateIn, d_headerIn: dict = None) -> structures.WriteResult:
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult(f"create_{s_docNameIn}", b_dryRunIn)
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            dt_date = dt_dateIn or datetime.now(self.c_connection.tz_kiev).replace(tzinfo=None)
+            c_party, c_contract = self._party(c_plan, s_partyCodeIn, b_supplierIn)
+            c_wh = self._try(c_plan, lambda: self.c_connection.find_ref("Склады", s_codeIn=s_warehouseCodeIn, s_whatIn="Склад"))
+            c_org = self._org(c_plan)
+            c_ptype = None
+            if c_contract is not None and not b_supplierIn:
+                c_ptype = c_contract.ТипЦен
+            l_rows = self._items(c_plan, l_itemsIn, c_wh, c_ptype, dt_date, b_priceRequiredIn=b_supplierIn, b_discountOkIn=not b_supplierIn)
+            c_plan.d_fields.update({"counteragent": s_partyCodeIn, "warehouse": s_warehouseCodeIn, "date": dt_date.isoformat(),
+                                    "posted_requested": b_postIn, **(d_headerIn or {})})
+            self._summary(c_plan, l_rows)
+            if c_plan.l_errors or b_dryRunIn:
+                return _fail(c_plan)
+            c_doc = getattr(self.c_v8.Documents, s_docNameIn).CreateDocument()
+            try:
+                c_doc.Заполнить(None)  # let 1C fill defaults (operation kind, VAT flags, ...); explicit values below win
+            except Exception as e:
+                log_sys(f"{s_docNameIn}: default filling skipped: {e}", 1)
+            c_doc.Дата = com_date(dt_date)
+            c_doc.Организация, c_doc.Контрагент, c_doc.ДоговорКонтрагента = c_org, c_party, c_contract
+            c_doc.ВалютаДокумента = self.c_connection.find_ref("Валюты", s_codeIn="980", s_whatIn="Валюту")
+            c_doc.КурсВзаиморасчетов, c_doc.КратностьВзаиморасчетов = 1.0, 1
+            c_doc.Комментарий = (d_headerIn or {}).get("comment") or "Створено через oneCInteraction"
+            if b_supplierIn:
+                c_doc.СкладОрдер = c_wh
+                for s_attr, s_key in (("НомерВходящегоДокумента", "incoming_number"),):
+                    if (d_headerIn or {}).get(s_key):
+                        setattr(c_doc, s_attr, d_headerIn[s_key])
+            else:
+                c_doc.Склад = c_wh
+                if c_ptype is not None and not c_ptype.IsEmpty():
+                    c_doc.ТипЦен = c_ptype
+            n_total = 0.0
+            for r in l_rows:
+                c_row = c_doc.Товары.Add()
+                c_row.Номенклатура, c_row.ХарактеристикаНоменклатуры = r["nom"], r["char"]
+                c_row.ЕдиницаИзмерения, c_row.Коэффициент = r["nom"].ЕдиницаХраненияОстатков, 1
+                c_row.Количество, c_row.Цена = r["qty"], r["price"]
+                c_row.СтавкаНДС = r["nom"].СтавкаНДС
+                if s_docNameIn in ("РеализацияТоваровУслуг", "ПоступлениеТоваровУслуг"):
+                    c_row.Склад = c_wh
+                if not b_supplierIn:
+                    c_row.ПроцентСкидкиНаценки = r["disc"]
+                n_total += self._fill_row_sums(c_doc, c_row, r["qty"], r["price"], r["disc"])
+            c_doc.СуммаДокумента = round(n_total, 2)
+            self._save(c_plan, c_doc, b_postIn, s_whatIn)
+        return c_plan
+
+    def create_realization(self, s_customerCodeIn: str = "", s_warehouseCodeIn: str = "", l_itemsIn: list = None,
+                           s_orderCodeIn: str = "", b_dryRunIn: bool = False, b_postIn: bool = False, dt_dateIn: datetime = None) -> structures.WriteResult:
+        """Realization (РеализацияТоваровУслуг). With s_orderCodeIn it is created from that order (customer/warehouse/items come
+        from the order); otherwise directly from l_itemsIn = [{article|code, characteristic, quantity, price?, discount?}]."""
+        if s_orderCodeIn:
+            self.c_connection.guard_write(b_dryRunIn)
+            c_plan = structures.WriteResult("create_realization_from_order", b_dryRunIn, d_fields={"order": s_orderCodeIn})
+            with self.c_connection.lock:
+                self.c_connection.require_connection()
+                if self.c_connection.orders._find_order_ref(s_orderCodeIn) is None:
+                    c_plan.l_errors.append(f"Замовлення '{s_orderCodeIn}' не знайдено.")
+                if c_plan.l_errors or b_dryRunIn:
+                    return _fail(c_plan)
+                d_res = self.c_connection.orders.create_or_post_realization(s_orderCodeIn, post_existing_draft=False, b_postIn=b_postIn)
+            if not d_res.get("success"):
+                raise OneCError(d_res.get("error", "Не вдалося створити реалізацію."))
+            c_plan.s_number, c_plan.s_uuid, c_plan.b_posted = d_res["realization_number"], d_res["realization_uuid"], d_res["is_posted"]
+            if d_res.get("already_existed"):
+                c_plan.l_warnings.append("Реалізація для цього замовлення вже існувала, нову не створено.")
+            if d_res.get("warning"):
+                c_plan.l_warnings.append(d_res["warning"])
+            return c_plan
+        return self._create_goods_document("РеализацияТоваровУслуг", "Реалізацію", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
+                                           b_dryRunIn, b_postIn, False, dt_dateIn)
+
+    def create_invoice(self, s_customerCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
+                       b_postIn: bool = False, dt_dateIn: datetime = None) -> structures.WriteResult:
+        """Invoice for payment (СчетНаОплатуПокупателю) without an order. Items as in create_realization."""
+        return self._create_goods_document("СчетНаОплатуПокупателю", "Рахунок на оплату", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
+                                           b_dryRunIn, b_postIn, False, dt_dateIn)
+
+    def create_receipt(self, s_supplierCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
+                       b_postIn: bool = False, s_incomingNumberIn: str = "", dt_dateIn: datetime = None) -> structures.WriteResult:
+        """Goods receipt from a supplier (ПоступлениеТоваровУслуг). The purchase price is required in every item; no discounts."""
+        d_header = {"incoming_number": s_incomingNumberIn} if s_incomingNumberIn else {}
+        return self._create_goods_document("ПоступлениеТоваровУслуг", "Надходження", s_supplierCodeIn, s_warehouseCodeIn, l_itemsIn,
+                                           b_dryRunIn, b_postIn, True, dt_dateIn, d_header)
+
+    # ---- return ----------------------------------------------------------
+    def create_return(self, s_realizationUuidIn: str, l_itemsIn: list = None, b_dryRunIn: bool = False, b_postIn: bool = False) -> structures.WriteResult:
+        """Return from a customer (ВозвратТоваровОтПокупателя) based on a realization. l_itemsIn = [{article, characteristic?,
+        quantity}] (quantity <= sold); empty list returns everything."""
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("create_return", b_dryRunIn, d_fields={"realization": s_realizationUuidIn})
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            c_real = self._ref_by_uuid("РеализацияТоваровУслуг", s_realizationUuidIn)
+            if c_real is None:
+                raise NotFoundError(f"Реалізацію з UUID '{s_realizationUuidIn}' не знайдено.")
+            c_robj = c_real.GetObject()
+            if not c_robj.Проведен:
+                c_plan.l_errors.append("Реалізація не проведена: повернення можливе лише за проведеною реалізацією.")
+            d_sold = {}
+            for c_row in c_robj.Товары:
+                k = (str(c_row.Номенклатура.Артикул), str(self.c_v8.String(c_row.ХарактеристикаНоменклатуры)))
+                d_sold[k] = d_sold.get(k, 0.0) + float(c_row.Количество)
+            d_want = {}
+            for i, d in enumerate(l_itemsIn or [], 1):
+                s_art, s_char = str(d.get("article", "")).strip(), str(d.get("characteristic", "") or "").strip()
+                try:
+                    n_qty = float(d.get("quantity", 0))
+                except (TypeError, ValueError):
+                    n_qty = 0.0
+                if n_qty <= 0:
+                    c_plan.l_errors.append(f"Позиція {i} ({s_art}): кількість має бути більше 0.")
+                    continue
+                l_keys = [k for k in d_sold if k[0] == s_art and (not s_char or k[1] == s_char)]
+                if len(l_keys) != 1:
+                    c_plan.l_errors.append(f"Позиція {i}: товар '{s_art}' {s_char} " + ("відсутній у реалізації." if not l_keys else "неоднозначний, вкажіть characteristic."))
+                    continue
+                if n_qty > d_sold[l_keys[0]]:
+                    c_plan.l_errors.append(f"Позиція {i} ({s_art}): повертається {n_qty}, а продано {d_sold[l_keys[0]]}.")
+                    continue
+                d_want[l_keys[0]] = d_want.get(l_keys[0], 0.0) + n_qty
+            if not l_itemsIn:
+                d_want = dict(d_sold)
+                c_plan.l_warnings.append("Позиції не вказано: повертається все з реалізації.")
+            c_plan.d_fields["items"] = [{"article": k[0], "characteristic": k[1], "quantity": q} for k, q in d_want.items()]
+            if c_plan.l_errors or b_dryRunIn:
+                return _fail(c_plan)
+            c_doc = self.c_v8.Documents.ВозвратТоваровОтПокупателя.CreateDocument()
+            c_doc.Заполнить(c_real)
+            c_doc.Дата = com_date(datetime.now(self.c_connection.tz_kiev).replace(tzinfo=None))
+            if c_doc.Товары.Count() == 0:
+                raise OneCError("Документ повернення не заповнився на основі реалізації.")
+            n_total = 0.0
+            for c_row in [r for r in c_doc.Товары]:
+                k = (str(c_row.Номенклатура.Артикул), str(self.c_v8.String(c_row.ХарактеристикаНоменклатуры)))
+                if k not in d_want:
+                    c_doc.Товары.Delete(c_row)  # row of the unsaved return document, not data in the base
+                    continue
+                c_row.Количество = d_want[k]
+                n_total += self._fill_row_sums(c_doc, c_row, d_want[k], float(c_row.Цена), float(c_row.ПроцентСкидкиНаценки or 0))
+            c_doc.СуммаДокумента = round(n_total, 2)
+            c_doc.Комментарий = "Створено через oneCInteraction"
+            self._save(c_plan, c_doc, b_postIn, "Повернення від покупця")
+        return c_plan
+
+    # ---- sales order (wrapper over orders.push) ----------------------------
+    def create_sales_order(self, c_orderIn: structures.Order, b_dryRunIn: bool = False, b_postIn: bool = False) -> structures.WriteResult:
+        """Customer order via orders.push (unposted by default). Items use OrderItem.s_productCode (1C code).
+        A customer without a code is created by push (real run); the dry run only warns about it."""
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("create_sales_order", b_dryRunIn)
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            if not self.c_connection.s_warehouse_code or not self.c_connection.s_organisation_code:
+                c_plan.l_errors.append("Не задано код складу та/або організації (Connection.s_warehouse_code / s_organisation_code).")
+            c_customer = c_orderIn.c_orderCustomer
+            if c_customer is None:
+                c_plan.l_errors.append("У замовленні не вказано контрагента.")
+            elif c_customer.s_customerCode:
+                self._try(c_plan, lambda: self.c_connection.find_ref("Контрагенты", s_codeIn=c_customer.s_customerCode, s_whatIn="Контрагента"))
+            else:
+                c_plan.l_warnings.append("Код контрагента не вказано: його буде створено.")
+            if not c_orderIn.l_orderItemsList:
+                c_plan.l_errors.append("Список позицій порожній.")
+            for i, c_item in enumerate(c_orderIn.l_orderItemsList, 1):
+                if not c_item.n_productCount or c_item.n_productCount <= 0:
+                    c_plan.l_errors.append(f"Позиція {i} ({c_item.s_productCode}): кількість має бути більше 0.")
+                self._try(c_plan, lambda: self.c_connection.find_ref("Номенклатура", s_codeIn=c_item.s_productCode, s_whatIn=f"Позиція {i}: товар з кодом"))
+            c_plan.d_fields = {"items": [{"code": c.s_productCode, "quantity": c.n_productCount} for c in c_orderIn.l_orderItemsList],
+                               "posted_requested": b_postIn}
+            if c_plan.l_errors or b_dryRunIn:
+                return _fail(c_plan)
+            s_number = self.c_connection.orders.push(c_orderIn, b_postIn=b_postIn)
+            if not s_number:
+                raise OneCError("Замовлення не створено (деталі в логах бібліотеки).")
+            c_plan.s_number, c_plan.s_uuid, c_plan.b_posted = str(s_number), c_orderIn.s_uuid, bool(b_postIn)
+        return c_plan
