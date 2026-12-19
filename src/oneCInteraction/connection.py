@@ -1,11 +1,9 @@
 import re
 import sys
 import threading
-import warnings
 from typing import Optional
-import pytz
+from zoneinfo import ZoneInfo
 from .log import log_sys
-from ._compat import ReadOnlyWarning
 from .errors import OneCError, ReadOnlyError, NotFoundError, ValidationError
 from ._com import clamp_limit, com_date, to_simple, uuid_of
 from .nomenclature import NomenclatureManager
@@ -103,10 +101,23 @@ def format_com_error(e: Exception, s_prog_id: str = "V83.COMConnector") -> str:
     return str(e)
 
 
+class KyivZone(ZoneInfo):
+    """Europe/Kyiv as zoneinfo with the two pytz methods the 1.x code base used on `Connection.tz_kiev`."""
+
+    def __new__(cls):
+        return super().__new__(cls, "Europe/Kyiv")
+
+    def localize(self, dt_in, is_dst=None):
+        return dt_in.replace(tzinfo=self)
+
+    def normalize(self, dt_in):
+        return dt_in
+
+
 class Connection:
     """Manages the COM connection to 1C and hosts managers to interact with different modules."""
     
-    tz_kiev = pytz.timezone('Europe/Kiev')
+    tz_kiev = KyivZone()
 
     def __init__(
         self,
@@ -117,14 +128,15 @@ class Connection:
         s_databaseNameIn: Optional[str] = None,
         s_progIdIn: str = "V83.COMConnector",
         read_only: bool = True,
-        legacy_errors: bool = True
+        legacy_errors: bool = False
     ):
         """Initializes connection details, saves required codes, and instantiates managers.
 
-        read_only=True (default): new write methods raise ReadOnlyError; legacy write methods (orders.push,
-        customers.create, ...) still write in 1.6 but emit ReadOnlyWarning - in 2.0 they raise too.
-        legacy_errors=True (default in 1.6): legacy getters return None/[]/""/False on failure (with a
-        DeprecationWarning); False makes them raise NotFoundError/ValidationError/OneCError like in 2.0."""
+        read_only=True (default): every write method, including orders.push / customers.create / ...,
+        raises ReadOnlyError before any call to 1C. Pass read_only=False to write.
+        legacy_errors=False (default): getters raise NotFoundError / ValidationError / OneCError.
+        legacy_errors=True is a transition switch: getters return None / [] / "" / False like in 1.x
+        (with a DeprecationWarning) and it is removed in 3.0."""
         has_file = bool(s_oneCDatabasePathIn)
         has_server = bool(s_serverIn or s_databaseNameIn)
 
@@ -147,8 +159,7 @@ class Connection:
         # Safe mode: new write methods raise ReadOnlyError unless read_only=False is passed explicitly.
         self.read_only = read_only
         self.legacy_errors = legacy_errors
-        self._warned_legacy_writes = set()
-        # COM objects live in the thread that connected: one Connection per thread; lock guards re-entrant use.
+                # COM objects live in the thread that connected: one Connection per thread; lock guards re-entrant use.
         self.lock = threading.RLock()
         self._owner_thread = None
 
@@ -181,7 +192,7 @@ class Connection:
         s_passwordIn: str = "",
         s_progIdIn: str = "V83.COMConnector",
         read_only: bool = True,
-        legacy_errors: bool = True
+        legacy_errors: bool = False
     ) -> "Connection":
         """Factory method to create a Connection to a file-based 1C database."""
         return cls(
@@ -202,7 +213,7 @@ class Connection:
         s_passwordIn: str = "",
         s_progIdIn: str = "V83.COMConnector",
         read_only: bool = True,
-        legacy_errors: bool = True
+        legacy_errors: bool = False
     ) -> "Connection":
         """Factory method to create a Connection to a 1C:Enterprise server cluster database."""
         return cls(
@@ -350,17 +361,10 @@ class Connection:
         return self.c_v8
 
     def guard_legacy_write(self, s_methodIn: str) -> None:
-        """Guard for legacy write methods. 1.6: in read_only mode warns (ReadOnlyWarning) and still writes,
-        so existing integrations keep working. 2.0: raises ReadOnlyError like guard_write()."""
-        if not self.read_only:
-            return
-        if s_methodIn not in self._warned_legacy_writes:
-            self._warned_legacy_writes.add(s_methodIn)
-            log_sys(f"{s_methodIn} called on a read_only connection: allowed in 1.6, raises ReadOnlyError in 2.0. "
-                    f"Pass read_only=False to Connection to keep writing.", 1)
-        warnings.warn(
-            f"{s_methodIn} writes to 1C although the connection is read_only. oneCInteraction 2.0 raises "
-            f"ReadOnlyError here: create the Connection with read_only=False.", ReadOnlyWarning, stacklevel=3)
+        """Guard for the pre-1.6 write methods (orders.push, customers.create, ...). Same as guard_write()."""
+        if self.read_only:
+            raise ReadOnlyError(f"{s_methodIn}: з'єднання працює в режимі «тільки читання» (read_only=True). "
+                                f"Створіть Connection(..., read_only=False), щоб дозволити запис.")
 
     def guard_write(self, b_dryRunIn: bool = False) -> None:
         """Raises ReadOnlyError for a real write in read_only mode. Dry runs write nothing and are always allowed."""

@@ -319,6 +319,12 @@ All actions are logged automatically. The library resolves the root directory of
 
 ---
 
+## Upgrading to 2.0
+
+See the **2.0.0** section of `CHANGELOG.md`: getters raise `NotFoundError`/`ValidationError`/`OneCError`, legacy writers need
+`read_only=False`, DTOs have clean field names (old `s_*`/`c_*`/`l_*` names and `*In` keywords still work). The 1.6 notes below
+describe the same switches as opt-in.
+
 ## Upgrading to 1.6
 
 1.6 keeps every 1.5.x call working. Two things print warnings now, because they change in 2.0:

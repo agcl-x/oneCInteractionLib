@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime
 import sys
@@ -72,7 +73,19 @@ def _cached_logs_dir() -> str:
     return _logs_dir_cache[key]
 
 
+# Standard logging: the library logs to `logging.getLogger("oneCInteraction.<module>")`. A NullHandler is attached, so
+# an application that configures `logging` itself gets the records (and can set levels/rotation as it likes).
+logging.getLogger("oneCInteraction").addHandler(logging.NullHandler())
+N_MAX_LOG_BYTES = 5 * 1024 * 1024   # a per-module log file is rotated to <name>.log.1 above this size
+
+
+def _file_logging_enabled() -> bool:
+    return os.environ.get("ONEC_LOG_FILES", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def log_sys(message, errorFlag = 0, user_id = None):
+    """Compatibility wrapper (used by the consumer projects for their own logs too): forwards to `logging` and, unless
+    ONEC_LOG_FILES=0, still appends to logs/system/<calling module>.log (rotated at 5 MB)."""
     caller_filename = "system"
     try:
         # sys._getframe is O(1); inspect.stack() read source files for the whole stack on every call
@@ -80,7 +93,13 @@ def log_sys(message, errorFlag = 0, user_id = None):
     except Exception:
         pass
 
-    log_filename = f"{caller_filename.split('.')[0]}.log"
+    s_module = caller_filename.split('.')[0]
+    logging.getLogger(f"oneCInteraction.{s_module}" if s_module != "system" else "oneCInteraction").log(
+        logging.ERROR if errorFlag else logging.INFO, "%s", message)
+    if not _file_logging_enabled():
+        return
+
+    log_filename = f"{s_module}.log"
     s_level = '[ERROR]' if errorFlag else '\t'
     log_text = f"[{datetime.now().strftime('%H:%M %d.%m.%Y')}]{s_level} {message}\n"
 
@@ -105,5 +124,10 @@ def log_sys(message, errorFlag = 0, user_id = None):
 
 def log(file_path, log_text):
     with _log_lock:
+        try:
+            if os.path.getsize(file_path) > N_MAX_LOG_BYTES:
+                os.replace(file_path, file_path + ".1")
+        except OSError:
+            pass
         with open(file_path, "a", encoding="utf-8") as f:
             f.write(log_text)

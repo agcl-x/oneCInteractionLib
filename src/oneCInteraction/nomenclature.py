@@ -233,9 +233,9 @@ class NomenclatureManager(NomenclatureWriteMixin):
             if not l_itemsBasicInfo:
                 return []
 
-            d_batchDetails = self._fetch_batch_details(l_productRefs)
-            d_batchArrivals = self._fetch_batch_last_arrivals(l_productRefs)
-            d_batchProperties = self._fetch_batch_properties(l_productRefs)
+            d_batchDetails = self.fetch_batch_details(l_productRefs)
+            d_batchArrivals = self.fetch_batch_last_arrivals(l_productRefs)
+            d_batchProperties = self.fetch_batch_properties(l_productRefs)
             
             l_allCharRefs = []
             for s_productUuid in d_batchDetails:
@@ -245,7 +245,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
                         l_allCharRefs.append(c_charRef)
             
             d_batchChars = self.c_connection.characteristics.fetch_batch(l_allCharRefs)
-            d_batchImages = self._fetch_batch_image_metadata(l_productRefs)
+            d_batchImages = self.fetch_batch_image_metadata(l_productRefs)
 
             l_nomenclatures = []
             for d_item in l_itemsBasicInfo:
@@ -303,7 +303,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
         except Exception as e:
             raise OneCError(f"Error in NomenclatureManager.search (batch): {e}") from e
 
-    def _fetch_batch_properties(self, l_productRefsIn: list) -> dict:
+    def fetch_batch_properties(self, l_productRefsIn: list) -> dict:
         """Batch fetches properties and values for a list of product references."""
         if not self.c_v8 or not l_productRefsIn:
             return {}
@@ -344,7 +344,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
 
         return d_productProps
 
-    def _fetch_batch_details(self, l_productRefsIn: list) -> dict:
+    def fetch_batch_details(self, l_productRefsIn: list) -> dict:
         """Batch fetches prices and stock quantities for a list of product references."""
         if not self.c_v8 or not l_productRefsIn:
             return {}
@@ -466,7 +466,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
 
         return d_batchData
 
-    def _fetch_batch_last_arrivals(self, l_productRefsIn: list) -> dict:
+    def fetch_batch_last_arrivals(self, l_productRefsIn: list) -> dict:
         """Batch fetches the last physical arrival date for a list of product references."""
         if not self.c_v8 or not l_productRefsIn:
             return {}
@@ -508,7 +508,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
 
         return d_arrivals
 
-    def _fetch_batch_image_metadata(self, l_productRefsIn: list) -> dict:
+    def fetch_batch_image_metadata(self, l_productRefsIn: list) -> dict:
         """Batch fetches image references (UUIDs) and data version for change detection."""
         if not self.c_v8 or not l_productRefsIn:
             return {}
@@ -1047,9 +1047,9 @@ class NomenclatureManager(NomenclatureWriteMixin):
                 return []
 
 
-            d_batchDetails = self._fetch_batch_details(l_productRefs)
-            d_batchArrivals = self._fetch_batch_last_arrivals(l_productRefs)
-            d_batchProperties = self._fetch_batch_properties(l_productRefs)
+            d_batchDetails = self.fetch_batch_details(l_productRefs)
+            d_batchArrivals = self.fetch_batch_last_arrivals(l_productRefs)
+            d_batchProperties = self.fetch_batch_properties(l_productRefs)
             
 
             l_allCharRefs = []
@@ -1062,7 +1062,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
             d_batchChars = self.c_connection.characteristics.fetch_batch(l_allCharRefs)
 
 
-            d_batchImages = self._fetch_batch_image_metadata(l_productRefs)
+            d_batchImages = self.fetch_batch_image_metadata(l_productRefs)
 
 
             l_nomenclatures = []
@@ -1205,9 +1205,9 @@ class NomenclatureManager(NomenclatureWriteMixin):
                 return []
 
 
-            d_batchDetails = self._fetch_batch_details(l_productRefs)
-            d_batchArrivals = self._fetch_batch_last_arrivals(l_productRefs)
-            d_batchProperties = self._fetch_batch_properties(l_productRefs)
+            d_batchDetails = self.fetch_batch_details(l_productRefs)
+            d_batchArrivals = self.fetch_batch_last_arrivals(l_productRefs)
+            d_batchProperties = self.fetch_batch_properties(l_productRefs)
             
 
             l_allCharRefs = []
@@ -1220,7 +1220,7 @@ class NomenclatureManager(NomenclatureWriteMixin):
             d_batchChars = self.c_connection.characteristics.fetch_batch(l_allCharRefs)
 
 
-            d_batchImages = self._fetch_batch_image_metadata(l_productRefs)
+            d_batchImages = self.fetch_batch_image_metadata(l_productRefs)
 
 
             l_nomenclatures = []
@@ -1279,3 +1279,9 @@ class NomenclatureManager(NomenclatureWriteMixin):
             raise
         except Exception as e:
             raise OneCError(f"Error in getNomenclaturesByCategory (batch): {e}") from e
+
+    # pre-2.0 private names, still used by consumer projects
+    _fetch_batch_details = fetch_batch_details
+    _fetch_batch_last_arrivals = fetch_batch_last_arrivals
+    _fetch_batch_image_metadata = fetch_batch_image_metadata
+    _fetch_batch_properties = fetch_batch_properties
