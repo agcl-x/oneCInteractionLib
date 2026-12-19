@@ -15,7 +15,7 @@ A modular Python library for interacting with «1C:Enterprise» databases via a 
 
 ## Installation
 
-This library requires a Windows operating system with the 1C:Enterprise 8.3 platform installed and the `pywin32` package.
+This library requires Python 3.10+ and a Windows operating system with the 1C:Enterprise 8.3 platform installed and the `pywin32` package.
 
 Install the package:
 ```bash
@@ -196,8 +196,8 @@ Defined in [nomenclature.py](file:///c:/Users/agcl/PycharmProjects/oneCInteracti
 
 - `get(s_articleIn: str = "", s_nameIn: str = "", s_codeIn: str = "") -> Nomenclature | None`
   Searches for and returns a product by its article, name, or code. Fetches retail, wholesale, and purchase prices, stock balances by warehouses, characteristics, and the parent group's UUID (`s_parent_uuid`).
-- `search(s_queryIn: str, s_searchByIn: str = "all") -> list`
-  Searches for nomenclature items by a query string matching the name, article, code, or all of them. Returns a list of `Nomenclature` objects (without full detailed price/stock breakdown, but containing basic fields).
+- `search(s_queryIn: str, s_searchByIn: str = "all", n_limitIn: int = None) -> list`
+  Searches for nomenclature items by a query string matching the name, article, code, or all of them. Returns a list of `Nomenclature` objects (without full detailed price/stock breakdown, but containing basic fields). `n_limitIn` caps the rows read from 1C; `%`, `_`, `[` in the query are matched literally.
 - `get_images(c_productObjIn: Nomenclature, s_imageDirIn: str = None) -> list`
   Downloads all attached images for a product from 1C. Saves them in the specified directory `s_imageDirIn` (defaults to `data/images`). Returns a list of the saved filenames (e.g., `["[uuid]_0.jpg"]`).
 - `get_by_group(c_groupRefIn) -> list`
@@ -319,12 +319,26 @@ All actions are logged automatically. The library resolves the root directory of
 
 ---
 
+## Upgrading to 1.6
+
+1.6 keeps every 1.5.x call working. Two things print warnings now, because they change in 2.0:
+
+1. **Writing on a read-only connection.** `read_only=True` is the default. Legacy writers (`orders.push`, `customers.create`,
+   `orders.create_or_post_*`, ...) still write but emit `ReadOnlyWarning`. Projects that write to 1C should connect with
+   `Connection(..., read_only=False)` (also `create_file(..., read_only=False)` / `create_server(..., read_only=False)`).
+2. **Empty values instead of errors.** Legacy getters return `None` / `[]` / `""` / `False` on failure and emit
+   `DeprecationWarning`. Try `Connection(..., legacy_errors=False)` to get the 2.0 behaviour now:
+   `NotFoundError` (nothing with this code/name), `ValidationError` (bad input), `OneCError` (no connection, COM failure).
+
+Pin `oneCInteraction>=1.6,<2` until you have migrated. Every DTO has `to_dict()` with clean names
+(`price_retail`, `price_opt`, `price_purchase`, `count`, ...), see `CHANGELOG.md`.
+
 ## Safe modes and the MCP-oriented managers
 
 ### Modes: `read_only`, `dry_run`, `post`
 - `Connection(..., read_only=True)` is the default. Every **new** write method (`nomenclature.create/update/add_variety/set_prices/attach_image`,
   `groups.create`, `documents.create_*/post/unpost`) raises `ReadOnlyError` before the first call to 1C. Pass `read_only=False` to allow writing.
-  Legacy methods used by the site gateway (`orders.push`, `customers.create`, `create_or_post_*`) are **not** guarded (`properties.write/write_batch` ARE guarded now: they raise `ReadOnlyError` in `read_only` mode; `delete` is not), so existing integrations keep working.
+  Legacy methods used by the site gateway (`orders.push`, `customers.create`, `create_or_post_*`) only warn (`ReadOnlyWarning`) in 1.6 and raise in 2.0 (`properties.write/write_batch` ARE guarded now: they raise `ReadOnlyError` in `read_only` mode; `delete` is not), so existing integrations keep working.
 - `b_dryRunIn=True` never writes. It resolves everything it can (counterparty, contract, products, warehouse, prices, units...) and returns a `WriteResult`
   (`d_fields`, `d_resolved`, `l_errors`, `l_warnings`, `to_dict()`). Dry runs are allowed in `read_only` mode. A real run raises `ValidationError` with the same messages.
 - `b_postIn=False` (default) saves documents **unposted**. With `b_postIn=True` a failed posting falls back to a plain save and a warning in `l_warnings`.
@@ -372,7 +386,7 @@ Properties/values are never created silently: `create`, `update` and `add_variet
 Validation: counterparty and contract exist (a customer without a contract gets one, a supplier without one is an error), product exists, quantity > 0, price >= 0, low stock = warning only.
 
 ### Tests
-`python -m pytest tests/test_infra.py tests/test_analytics.py tests/test_nomenclature_write.py tests/test_documents.py tests/test_properties_strict.py` - mocked COM only (`tests/_fakes.py`), no database is touched.
+`pip install -e .[dev]` then `python -m pytest` - mocked COM only (`tests/_fakes.py`), no database is touched; runs on Linux and Windows (COM marshalling tests are skipped outside Windows).
 
 ## Usage Example
 
