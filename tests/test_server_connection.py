@@ -8,7 +8,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..',
 
 from oneCInteraction import Connection
 from oneCInteraction.connection import mask_connection_string, format_com_error
-import pywintypes
+import pytest
+
+pywintypes = pytest.importorskip("pywintypes")  # COM error objects exist only on Windows
 
 
 class TestServerConnection(unittest.TestCase):

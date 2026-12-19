@@ -7,7 +7,7 @@ name = "oneCInteraction"
 dynamic = ["version"]
 description = "A Python library for interacting with 1C:Enterprise databases via COM connection."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 authors = [
     { name = "agcl" }
 ]
@@ -22,5 +22,20 @@ dependencies = [
 ]
 
 
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.5"]
+
 [tool.setuptools_scm]
 
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+
+[tool.ruff]
+line-length = 160
+target-version = "py310"
+
+[tool.ruff.lint]
+# syntax errors, undefined names and other real bugs only; style is not enforced yet
+select = ["E9", "F63", "F7", "F82"]
