@@ -1,4 +1,6 @@
 from .log import log_sys
+from .errors import OneCError, NotFoundError, ValidationError
+from ._compat import legacy_result
 from . import structures
 
 class CategoriesManager:
@@ -9,15 +11,13 @@ class CategoriesManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
+    @legacy_result(lambda: None)
     def get(self, s_codeIn: str = "", s_nameIn: str = "") -> structures.Category | None:
         """Finds a single Category by its code or name in the specified catalog."""
-        if not self.c_v8:
-            log_sys("Failed to get category: No connection to 1C. Returning None", 1)
-            return None
+        self.c_connection.require_c_v8()
 
         if len(s_codeIn) == 0 and len(s_nameIn) == 0:
-            log_sys("Failed to get category: No category code or name. Returning None", 1)
-            return None
+            raise ValidationError("Failed to get category: No category code or name")
 
         try:
             log_sys(f"Trying to get category (code: '{s_codeIn}', name: '{s_nameIn}') from Справочник.КатегорииОбъектов...")
@@ -41,8 +41,7 @@ class CategoriesManager:
 
             c_result = c_query.Execute()
             if c_result is None or c_result.IsEmpty():
-                log_sys(f"Category (code: '{s_codeIn}', name: '{s_nameIn}') not found. Returning None", 1)
-                return None
+                raise NotFoundError(f"Category (code: '{s_codeIn}', name: '{s_nameIn}') not found")
 
             c_selection = c_result.Select()
             c_selection.Next()
@@ -57,19 +56,19 @@ class CategoriesManager:
                 s_codeIn=s_categoryCode,
                 s_uuidIn=s_uuid
             )
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in CategoriesManager.get: {e}", 1)
-            return None
+            raise OneCError(f"Error in CategoriesManager.get: {e}") from e
 
+    @legacy_result(lambda: None)
     def create(self, s_nameIn: str) -> structures.Category | None:
         """Creates a new Category in Справочник.КатегорииОбъектов."""
-        if not self.c_v8:
-            log_sys("Failed to create category: No connection to 1C. Returning None", 1)
-            return None
+        self.c_connection.guard_legacy_write("categories.create")
+        self.c_connection.require_c_v8()
 
         if len(s_nameIn) == 0:
-            log_sys("Failed to create category: Name is empty. Returning None", 1)
-            return None
+            raise ValidationError("Failed to create category: Name is empty")
 
         try:
             # Determine the maximum description length from 1C metadata with default fallbacks
@@ -103,7 +102,8 @@ class CategoriesManager:
                 s_codeIn=s_categoryCode,
                 s_uuidIn=s_uuid
             )
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in CategoriesManager.create: {e}", 1)
-            return None
+            raise OneCError(f"Error in CategoriesManager.create: {e}") from e
 

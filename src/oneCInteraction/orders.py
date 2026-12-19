@@ -3,6 +3,8 @@ import tempfile
 from typing import Optional
 from datetime import datetime, date, timezone
 from .log import log_sys
+from .errors import OneCError, NotFoundError, ValidationError
+from ._compat import legacy_result
 from . import structures
 
 class OrdersManager:
@@ -13,16 +15,15 @@ class OrdersManager:
     def c_v8(self):
         return self.c_connection.c_v8
 
+    @legacy_result(lambda: "")
     def push(self, c_orderObjIn, b_postIn: bool = True) -> str:
         """Pushes a new customer order to 1C database, returning the created order number or empty string.
         b_postIn=False saves the document without posting (default True keeps the legacy behaviour)."""
-        if not self.c_v8:
-            log_sys("Failed to push order: No connection to 1C. Returning \"\"", 1)
-            return ""
+        self.c_connection.guard_legacy_write("orders.push")
+        self.c_connection.require_c_v8()
             
         if not self.c_connection.s_warehouse_code or not self.c_connection.s_organisation_code:
-            log_sys("Failed to push order: No warehouse code and/or organisation code. Returning \"\"", 1)
-            return ""
+            raise ValidationError("Failed to push order: No warehouse code and/or organisation code")
 
         try:
             c_newOrder = self.c_v8.Documents.ЗаказПокупателя.CreateDocument()
@@ -36,8 +37,7 @@ class OrdersManager:
                     log_sys(f"Can't find main warehouse by code: {self.c_connection.s_warehouse_code}. Returning \"\"", 1)
                 c_newOrder.СкладГруппа = c_warehouseRef
             except Exception as e:
-                log_sys(f"Failed main warehouse finding: {e}. Returning \"\"", 1)
-                return ""
+                raise OneCError(f"Failed main warehouse finding: {e}") from e
 
             # Date
             log_sys("Trying to add date to order...")
@@ -94,8 +94,7 @@ class OrdersManager:
                     log_sys(f"Failed to resolve customer: {e}.", 1)
             
             if not c_clientRef or c_clientRef.IsEmpty():
-                log_sys("Customer reference is empty or not resolved in 1C. Returning \"\"", 1)
-                return ""
+                raise OneCError("Customer reference is empty or not resolved in 1C")
 
             try:
                 c_newOrder.Контрагент = c_clientRef
@@ -104,15 +103,13 @@ class OrdersManager:
                 c_newOrder.ДоговорКонтрагента = c_clientRef.ОсновнойДоговорКонтрагента
                 log_sys("Contragent and ContragentContract successfully added to order")
             except Exception as e:
-                log_sys(f"Failed adding contragent/contract reference to order: {e}. Returning \"\"", 1)
-                return ""
+                raise OneCError(f"Failed adding contragent/contract reference to order: {e}") from e
 
             # Organisation
             log_sys("Trying to add organisation to order...")
             c_newOrder.Организация = self.c_v8.Catalogs.Организации.FindByCode(self.c_connection.s_organisation_code)
             if c_newOrder.Организация.IsEmpty():
-                log_sys("Failed adding organisation. Returning \"\"", 1)
-                return ""
+                raise OneCError("Failed adding organisation")
             log_sys("Organisation successfully added to order")
 
             # Bank Account
@@ -384,12 +381,12 @@ class OrdersManager:
                         log_sys(f"Could not extract order UUID: {ue}", 1)
                     return c_newOrder.Номер
                 except Exception as e2:
-                    log_sys(f"Failed saving order: {e2}")
-                    return ""
+                    raise OneCError(f"Failed saving order: {e2}") from e2
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Unexpected error in posting order: {e}. Returning \"\"", 1)
-            return ""
+            raise OneCError(f"Unexpected error in posting order: {e}") from e
 
     def _parse_order_ref(self, c_orderRef):
         """Helper to parse a 1C ЗаказПокупателя reference or object into structures.Order."""
@@ -490,15 +487,14 @@ class OrdersManager:
             log_sys(f"Error parsing 1C order ref: {e}", 1)
             return None
 
+    @legacy_result(lambda: None)
     def get_by_uuid(self, s_uuidIn: str):
         """Retrieves and parses a customer order by its 1C UUID."""
-        if not self.c_v8:
-            log_sys("Failed to get order by UUID: No connection to 1C.", 1)
-            return None
+        self.c_connection.require_c_v8()
 
         clean_uuid = str(s_uuidIn).strip()
         if not clean_uuid:
-            return None
+            raise ValidationError("Failed to get order by UUID: empty UUID")
 
         try:
             log_sys(f"Searching for order with UUID: {clean_uuid}...")
@@ -506,26 +502,24 @@ class OrdersManager:
             c_orderRef = self.c_v8.Documents.ЗаказПокупателя.GetRef(v8_uuid)
 
             if c_orderRef.IsEmpty():
-                log_sys(f"Order with UUID {clean_uuid} not found in 1C.", 1)
-                return None
+                raise NotFoundError(f"Order with UUID {clean_uuid} not found in 1C.")
 
             c_resultOrder = self._parse_order_ref(c_orderRef)
             if c_resultOrder:
                 log_sys(f"Order with UUID {clean_uuid} successfully fetched (number: {c_resultOrder.n_orderCode}).")
             return c_resultOrder
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error occurred while retrieving order by UUID {clean_uuid}: {e}", 1)
-            return None
+            raise OneCError(f"Error occurred while retrieving order by UUID {clean_uuid}: {e}") from e
 
+    @legacy_result(lambda: None)
     def get(self, s_codeIn: str):
         """Retrieves and parses the most recent customer order by its 1C document number."""
-        if not self.c_v8:
-            log_sys("Failed to get order: No connection to 1C. Returning None", 1)
-            return None
+        self.c_connection.require_c_v8()
 
         if len(s_codeIn) < 2:
-            log_sys(f"Failed to get order: Wrong code format ({s_codeIn}). Returning None", 1)
-            return None
+            raise ValidationError(f"Failed to get order: Wrong code format ({s_codeIn})")
 
         try:
             log_sys(f"Searching for order with number: {s_codeIn}...")
@@ -552,23 +546,22 @@ class OrdersManager:
                 c_orderRef = sel.Ref
 
             if not c_orderRef or c_orderRef.IsEmpty():
-                log_sys(f"Order with number {s_codeIn} not found in 1C.", 1)
-                return None
+                raise NotFoundError(f"Order with number {s_codeIn} not found in 1C.")
 
             c_resultOrder = self._parse_order_ref(c_orderRef)
             if c_resultOrder:
                 log_sys(f"Order {s_codeIn} successfully fetched and parsed (UUID: {c_resultOrder.s_uuid}).")
             return c_resultOrder
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error occurred while retrieving order {s_codeIn}: {e}", 1)
-            return None
+            raise OneCError(f"Error occurred while retrieving order {s_codeIn}: {e}") from e
 
+    @legacy_result(lambda: [])
     def get_by_date(self, target_date, s_counteragent_code: str = "") -> list:
         """Retrieves all orders for a specific date (date or datetime object), optionally filtered by counteragent or counteragent group code."""
-        if not self.c_v8:
-            log_sys("Failed to get orders by date: No connection to 1C.", 1)
-            return []
+        self.c_connection.require_c_v8()
 
         try:
             log_sys(f"Fetching orders for date {target_date}...")
@@ -580,8 +573,7 @@ class OrdersManager:
             elif hasattr(target_date, "year") and hasattr(target_date, "month") and hasattr(target_date, "day"):
                 dt_obj = datetime(target_date.year, target_date.month, target_date.day)
             else:
-                log_sys(f"Invalid date format passed to get_by_date: {target_date}. Returning []", 1)
-                return []
+                raise ValidationError(f"Invalid date format passed to get_by_date: {target_date}")
 
             if dt_obj.tzinfo is not None:
                 dt_obj = dt_obj.astimezone(self.c_connection.tz_kiev)
@@ -604,8 +596,7 @@ class OrdersManager:
             if s_counteragent_code:
                 c_clientRef = self.c_v8.Catalogs.Контрагенты.FindByCode(s_counteragent_code)
                 if c_clientRef is None or c_clientRef.IsEmpty():
-                    log_sys(f"Counteragent with code '{s_counteragent_code}' not found in 1C. Returning []", 1)
-                    return []
+                    raise NotFoundError(f"Counteragent with code '{s_counteragent_code}' not found in 1C")
                 s_query_text += "\n  AND Контрагент В ИЕРАРХИИ(&ClientRef)"
                 c_query.SetParameter("ClientRef", c_clientRef)
 
@@ -629,22 +620,22 @@ class OrdersManager:
             log_sys(f"Successfully retrieved {len(l_ordersList)} orders for date {target_date}.")
             return l_ordersList
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error in get_by_date: {e}", 1)
-            return []
+            raise OneCError(f"Error in get_by_date: {e}") from e
 
+    @legacy_result(lambda: False)
     def update_info(self, c_orderObjIn) -> bool:
         """Updates the comment details of an order in 1C with PIB, phone, customer ID, TTN and status."""
-        if not self.c_v8:
-            log_sys("Failed to update order info: No connection to 1C.", 1)
-            return False
+        self.c_connection.guard_legacy_write("orders.update_info")
+        self.c_connection.require_c_v8()
 
         try:
             c_orderRef = self.c_v8.Documents.ЗаказПокупателя.FindByNumber(c_orderObjIn.n_orderCode)
 
             if c_orderRef.IsEmpty():
-                log_sys(f"Order with number {c_orderObjIn.n_orderCode} not found for update.", 1)
-                return False
+                raise NotFoundError(f"Order with number {c_orderObjIn.n_orderCode} not found for update.")
 
             c_orderObj1c = c_orderRef.GetObject()
             c_customer = c_orderObjIn.c_orderCustomer
@@ -662,9 +653,10 @@ class OrdersManager:
             log_sys(f"Order {c_orderObjIn.n_orderCode} info successfully updated in 1C.")
             return True
 
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"Error occurred while updating order {c_orderObjIn.n_orderCode}: {e}", 1)
-            return False
+            raise OneCError(f"Error occurred while updating order {c_orderObjIn.n_orderCode}: {e}") from e
 
     def _resolve_characteristic(self, c_nomRef, s_itemProp: str):
         """
@@ -901,14 +893,14 @@ class OrdersManager:
 
         return None
 
+    @legacy_result(lambda: None)
     def print_order_invoice_pdf(self, order_identifier: str) -> Optional[bytes]:
         """
         Generates and returns PDF bytes for the invoice (Рахунок на оплату) of a customer order.
         """
         c_orderRef = self._find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
-            log_sys(f"print_order_invoice_pdf: Order '{order_identifier}' not found in 1C.", 1)
-            return None
+            raise NotFoundError(f"print_order_invoice_pdf: Order '{order_identifier}' not found in 1C.")
 
         try:
             c_orderObj = c_orderRef.GetObject()
@@ -916,12 +908,13 @@ class OrdersManager:
             pdf_bytes = self._print_document_object(c_orderObj, candidates)
             if pdf_bytes:
                 return pdf_bytes
-            log_sys(f"print_order_invoice_pdf: Could not generate invoice PDF for order '{order_identifier}'", 1)
-            return None
+            raise OneCError(f"print_order_invoice_pdf: Could not generate invoice PDF for order '{order_identifier}'")
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"print_order_invoice_pdf: Exception during invoice generation for '{order_identifier}': {e}", 1)
-            return None
+            raise OneCError(f"print_order_invoice_pdf: Exception during invoice generation for '{order_identifier}': {e}") from e
 
+    @legacy_result(lambda: None)
     def print_delivery_note_pdf(self, order_identifier: str) -> Optional[bytes]:
         """
         Generates and returns PDF bytes for the delivery note (Видаткова накладна)
@@ -929,8 +922,7 @@ class OrdersManager:
         """
         c_orderRef = self._find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
-            log_sys(f"print_delivery_note_pdf: Order '{order_identifier}' not found in 1C.", 1)
-            return None
+            raise NotFoundError(f"print_delivery_note_pdf: Order '{order_identifier}' not found in 1C.")
 
         c_realizeRef = None
         # 1. Query for linked РеализацияТоваровУслуг
@@ -965,8 +957,7 @@ class OrdersManager:
                 pass
 
         if not c_realizeRef or c_realizeRef.IsEmpty():
-            log_sys(f"print_delivery_note_pdf: No linked РеализацияТоваровУслуг found for order '{order_identifier}'.", 1)
-            return None
+            raise NotFoundError(f"print_delivery_note_pdf: No linked РеализацияТоваровУслуг found for order '{order_identifier}'.")
 
         try:
             c_realizeObj = c_realizeRef.GetObject()
@@ -974,11 +965,11 @@ class OrdersManager:
             pdf_bytes = self._print_document_object(c_realizeObj, candidates)
             if pdf_bytes:
                 return pdf_bytes
-            log_sys(f"print_delivery_note_pdf: Could not generate delivery note PDF for order '{order_identifier}'", 1)
-            return None
+            raise OneCError(f"print_delivery_note_pdf: Could not generate delivery note PDF for order '{order_identifier}'")
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"print_delivery_note_pdf: Exception during delivery note generation for '{order_identifier}': {e}", 1)
-            return None
+            raise OneCError(f"print_delivery_note_pdf: Exception during delivery note generation for '{order_identifier}': {e}") from e
 
     def create_or_post_realization(self, order_identifier: str, post_existing_draft: bool = True, b_postIn: bool = True) -> dict:
         """
@@ -990,6 +981,7 @@ class OrdersManager:
         b_postIn=False never posts (neither an existing draft nor the new document); default True keeps the legacy behaviour.
         Returns dict with status and details.
         """
+        self.c_connection.guard_legacy_write("orders.create_or_post_realization")
         if not self.c_v8:
             return {"success": False, "error": "No connection to 1C"}
 
@@ -1154,6 +1146,7 @@ class OrdersManager:
         If posting fails, falls back to saving (DocumentWriteMode.Write).
         Returns dict with status and details.
         """
+        self.c_connection.guard_legacy_write("orders.create_or_post_invoice")
         if not self.c_v8:
             return {"success": False, "error": "No connection to 1C"}
 
@@ -1272,6 +1265,7 @@ class OrdersManager:
             log_sys(f"create_or_post_invoice: Unexpected error: {e}", 1)
             return {"success": False, "error": str(e)}
 
+    @legacy_result(lambda: None)
     def print_order_pdf(self, order_identifier: str) -> Optional[bytes]:
         """
         Generates and returns PDF bytes for the Customer Order form (Бланк замовлення покупця)
@@ -1279,8 +1273,7 @@ class OrdersManager:
         """
         c_orderRef = self._find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
-            log_sys(f"print_order_pdf: Order '{order_identifier}' not found in 1C.", 1)
-            return None
+            raise NotFoundError(f"print_order_pdf: Order '{order_identifier}' not found in 1C.")
 
         try:
             c_orderObj = c_orderRef.GetObject()
@@ -1288,8 +1281,8 @@ class OrdersManager:
             pdf_bytes = self._print_document_object(c_orderObj, candidates)
             if pdf_bytes:
                 return pdf_bytes
-            log_sys(f"print_order_pdf: Could not generate order PDF for order '{order_identifier}'", 1)
-            return None
+            raise OneCError(f"print_order_pdf: Could not generate order PDF for order '{order_identifier}'")
+        except OneCError:
+            raise
         except Exception as e:
-            log_sys(f"print_order_pdf: Exception during order PDF generation for '{order_identifier}': {e}", 1)
-            return None
+            raise OneCError(f"print_order_pdf: Exception during order PDF generation for '{order_identifier}': {e}") from e

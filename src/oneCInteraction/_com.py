@@ -21,6 +21,14 @@ def clamp_limit(n_limitIn, n_defaultIn: int = N_DEFAULT_LIMIT) -> int:
     return min(n, N_MAX_LIMIT)
 
 
+def escape_like(s_textIn: str, s_escapeIn: str = "~") -> str:
+    """Escapes LIKE (ПОДОБНО) wildcards so user text matches literally. Use with СПЕЦСИМВОЛ "~"."""
+    s = str(s_textIn or "").replace(s_escapeIn, s_escapeIn * 2)
+    for ch in "%_[]^":
+        s = s.replace(ch, s_escapeIn + ch)
+    return s
+
+
 def com_date(dt_in: datetime) -> datetime:
     """Keeps the wall-clock time when passing a datetime to 1C (same trick as OrdersManager.push)."""
     return dt_in.replace(tzinfo=timezone.utc)

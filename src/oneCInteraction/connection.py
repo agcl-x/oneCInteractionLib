@@ -1,11 +1,11 @@
 import re
 import sys
 import threading
+import warnings
 from typing import Optional
-import pythoncom
 import pytz
-import win32com.client
 from .log import log_sys
+from ._compat import ReadOnlyWarning
 from .errors import OneCError, ReadOnlyError, NotFoundError, ValidationError
 from ._com import clamp_limit, com_date, to_simple, uuid_of
 from .nomenclature import NomenclatureManager
@@ -24,7 +24,20 @@ def mask_connection_string(s_conn: str) -> str:
     """Masks password in connection string for safe logging."""
     if not s_conn:
         return ""
-    return re.sub(r"(?i)(Pwd\s*=\s*')[^']*(')", r"\g<1>***\g<2>", s_conn)
+    return re.sub(r"(?i)(Pwd\s*=\s*')(?:[^']|'')*(')", r"\g<1>***\g<2>", s_conn)
+
+
+def quote_conn_value(s_valueIn) -> str:
+    """Quotes one value of a 1C connection string: wraps it in single quotes and doubles any quote inside,
+    so a password or path containing ' or ; can neither break the string nor inject extra parameters."""
+    return "'" + str(s_valueIn or "").replace("'", "''") + "'"
+
+
+def build_connection_string(s_pathIn=None, s_serverIn=None, s_databaseNameIn=None, s_usernameIn="", s_passwordIn="") -> str:
+    q = quote_conn_value
+    if s_pathIn:
+        return f"File={q(s_pathIn)};Usr={q(s_usernameIn)};Pwd={q(s_passwordIn)};"
+    return f"Srvr={q(s_serverIn)};Ref={q(s_databaseNameIn)};Usr={q(s_usernameIn)};Pwd={q(s_passwordIn)};"
 
 
 def format_com_error(e: Exception, s_prog_id: str = "V83.COMConnector") -> str:
@@ -103,9 +116,15 @@ class Connection:
         s_serverIn: Optional[str] = None,
         s_databaseNameIn: Optional[str] = None,
         s_progIdIn: str = "V83.COMConnector",
-        read_only: bool = True
+        read_only: bool = True,
+        legacy_errors: bool = True
     ):
-        """Initializes connection details, saves required codes, and instantiates managers."""
+        """Initializes connection details, saves required codes, and instantiates managers.
+
+        read_only=True (default): new write methods raise ReadOnlyError; legacy write methods (orders.push,
+        customers.create, ...) still write in 1.6 but emit ReadOnlyWarning - in 2.0 they raise too.
+        legacy_errors=True (default in 1.6): legacy getters return None/[]/""/False on failure (with a
+        DeprecationWarning); False makes them raise NotFoundError/ValidationError/OneCError like in 2.0."""
         has_file = bool(s_oneCDatabasePathIn)
         has_server = bool(s_serverIn or s_databaseNameIn)
 
@@ -127,14 +146,11 @@ class Connection:
         self.s_prog_id = s_progIdIn
         # Safe mode: new write methods raise ReadOnlyError unless read_only=False is passed explicitly.
         self.read_only = read_only
+        self.legacy_errors = legacy_errors
+        self._warned_legacy_writes = set()
         # COM objects live in the thread that connected: one Connection per thread; lock guards re-entrant use.
         self.lock = threading.RLock()
         self._owner_thread = None
-
-        if has_file:
-            self.s_connection_string = f"File='{s_oneCDatabasePathIn}';Usr='{s_usernameIn}';Pwd='{s_passwordIn}';"
-        else:
-            self.s_connection_string = f"Srvr='{s_serverIn}';Ref='{s_databaseNameIn}';Usr='{s_usernameIn}';Pwd='{s_passwordIn}';"
 
         self.c_v8 = None
         self.s_last_error = ""
@@ -164,7 +180,8 @@ class Connection:
         s_usernameIn: str = "",
         s_passwordIn: str = "",
         s_progIdIn: str = "V83.COMConnector",
-        read_only: bool = True
+        read_only: bool = True,
+        legacy_errors: bool = True
     ) -> "Connection":
         """Factory method to create a Connection to a file-based 1C database."""
         return cls(
@@ -172,7 +189,8 @@ class Connection:
             s_usernameIn=s_usernameIn,
             s_passwordIn=s_passwordIn,
             s_progIdIn=s_progIdIn,
-            read_only=read_only
+            read_only=read_only,
+            legacy_errors=legacy_errors
         )
 
     @classmethod
@@ -183,7 +201,8 @@ class Connection:
         s_usernameIn: str = "",
         s_passwordIn: str = "",
         s_progIdIn: str = "V83.COMConnector",
-        read_only: bool = True
+        read_only: bool = True,
+        legacy_errors: bool = True
     ) -> "Connection":
         """Factory method to create a Connection to a 1C:Enterprise server cluster database."""
         return cls(
@@ -192,8 +211,23 @@ class Connection:
             s_serverIn=s_serverIn,
             s_databaseNameIn=s_databaseNameIn,
             s_progIdIn=s_progIdIn,
-            read_only=read_only
+            read_only=read_only,
+            legacy_errors=legacy_errors
         )
+
+    @property
+    def s_connection_string(self) -> str:
+        """1C COM connection string, built on demand with every value quoted (see quote_conn_value).
+        Contains the password: never log it, use mask_connection_string()."""
+        if getattr(self, "_s_connection_string_override", None):
+            return self._s_connection_string_override
+        return build_connection_string(self.s_oneCDatabasePath, self.s_server, self.s_database_name,
+                                       self.s_username, self.s_password)
+
+    @s_connection_string.setter
+    def s_connection_string(self, s_valueIn: str) -> None:
+        # kept for callers that assign a hand-made string (pre-1.6 attribute)
+        self._s_connection_string_override = s_valueIn
 
     def initiate_connection(self) -> None:
         """Establishes COM connection to 1C and caches price type references."""
@@ -205,6 +239,8 @@ class Connection:
         s_masked = mask_connection_string(self.s_connection_string)
         log_sys(f"Trying to initiate connection ({s_masked})...")
         try:
+            import pythoncom  # pywin32 is imported lazily, so the package (and its tests) import on any OS
+            import win32com.client
             try:
                 pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
             except Exception:
@@ -305,6 +341,26 @@ class Connection:
         if self._owner_thread is not None and self._owner_thread != threading.get_ident():
             raise OneCError("COM-з'єднання створено в іншому потоці: створіть окремий Connection для кожного потоку.")
         return self.c_v8
+
+    def require_c_v8(self):
+        """Live COM object or OneCError. Unlike require_connection() it does not check the owner thread,
+        so legacy managers keep working for callers that share one Connection between threads."""
+        if not self.c_v8:
+            raise OneCError("Немає з'єднання з 1С. Викличте initiate_connection() або використайте 'with Connection(...)'.")
+        return self.c_v8
+
+    def guard_legacy_write(self, s_methodIn: str) -> None:
+        """Guard for legacy write methods. 1.6: in read_only mode warns (ReadOnlyWarning) and still writes,
+        so existing integrations keep working. 2.0: raises ReadOnlyError like guard_write()."""
+        if not self.read_only:
+            return
+        if s_methodIn not in self._warned_legacy_writes:
+            self._warned_legacy_writes.add(s_methodIn)
+            log_sys(f"{s_methodIn} called on a read_only connection: allowed in 1.6, raises ReadOnlyError in 2.0. "
+                    f"Pass read_only=False to Connection to keep writing.", 1)
+        warnings.warn(
+            f"{s_methodIn} writes to 1C although the connection is read_only. oneCInteraction 2.0 raises "
+            f"ReadOnlyError here: create the Connection with read_only=False.", ReadOnlyWarning, stacklevel=3)
 
     def guard_write(self, b_dryRunIn: bool = False) -> None:
         """Raises ReadOnlyError for a real write in read_only mode. Dry runs write nothing and are always allowed."""
