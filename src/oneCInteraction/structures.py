@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field, asdict
 from datetime import datetime
 
 class Nomenclature:
@@ -13,8 +14,20 @@ class Nomenclature:
         s_codeIn: str = "",
         l_imagesIn: list = None,
         dt_last_arrivalIn: datetime = None,
-        l_propertiesIn: list = None
+        l_propertiesIn: list = None,
+        s_full_nameIn: str = "",
+        s_group_nameIn: str = "",
+        s_kindIn: str = "",
+        s_vat_rateIn: str = "",
+        s_categoryIn: str = ""
     ):
+        # s_full_name/s_group_name/s_kind/s_vat_rate/s_category are used by NomenclatureManager.create();
+        # the group is taken from s_parent_uuid first, then from s_group_name.
+        self.s_full_name = s_full_nameIn
+        self.s_group_name = s_group_nameIn
+        self.s_kind = s_kindIn
+        self.s_vat_rate = s_vat_rateIn
+        self.s_category = s_categoryIn
         self.s_name = s_nameIn
         self.s_article = s_articleIn
         self.s_description = s_descriptionIn
@@ -172,3 +185,24 @@ class DiscountGroup:
         self.n_discount_percent = float(n_discount_percentIn)
         self.l_nomenclatures = l_nomenclaturesIn
 
+
+@dataclass
+class WriteResult:
+    """Outcome of a write method (or its dry run). JSON-friendly via to_dict()."""
+    s_action: str
+    b_dry_run: bool = False
+    d_fields: dict = field(default_factory=dict)      # what is/would be written (or diff {field: {"was", "now"}})
+    d_resolved: dict = field(default_factory=dict)    # found 1C objects: {what: presentation/uuid}
+    l_errors: list = field(default_factory=list)      # validation errors (dry run returns them, a real run raises)
+    l_warnings: list = field(default_factory=list)
+    s_uuid: str = ""
+    s_code: str = ""
+    s_number: str = ""
+    b_posted: bool = False
+
+    @property
+    def b_ok(self) -> bool:
+        return not self.l_errors
+
+    def to_dict(self) -> dict:
+        return asdict(self)

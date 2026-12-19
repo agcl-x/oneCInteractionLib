@@ -1,4 +1,5 @@
 from .connection import Connection
+from .errors import OneCError, ReadOnlyError, NotFoundError, ValidationError
 from .structures import (
     Nomenclature,
     Variety,
@@ -10,11 +11,16 @@ from .structures import (
     Customer,
     OrderItem,
     Order,
-    DiscountGroup
+    DiscountGroup,
+    WriteResult
 )
 
 __all__ = [
     'Connection',
+    'OneCError',
+    'ReadOnlyError',
+    'NotFoundError',
+    'ValidationError',
     'Nomenclature',
     'Variety',
     'Price',
@@ -25,5 +31,6 @@ __all__ = [
     'Customer',
     'OrderItem',
     'Order',
-    'DiscountGroup'
+    'DiscountGroup',
+    'WriteResult'
 ]
