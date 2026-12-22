@@ -394,6 +394,29 @@ Validation: counterparty and contract exist (a customer without a contract gets 
 ### Tests
 `pip install -e .[dev]` then `python -m pytest` - mocked COM only (`tests/_fakes.py`), no database is touched; runs on Linux and Windows (COM marshalling tests are skipped outside Windows).
 
+## Catalog editing (`connection.catalog`)
+Batch tools for editing groups, cards, properties and varieties. Every method takes `items` (up to 200 dicts) and `b_dryRunIn=True`, needs
+`Connection(read_only=False)` for a real run, and returns `{operation, database, summary, incomplete, warnings, results}` with a status per row.
+
+| Method | Row |
+|---|---|
+| `create_group` | `{name, parent_code?}` |
+| `update_group` | `{code, name?, parent_code?, expected_name?, expected_parent_code?}` |
+| `move_products` | `{code, group_code, expected_group_code?}` |
+| `set_deletion_mark` | `{object_type: group\|property_value, code, value?, property_code?, expected_marked?}` |
+| `create_property` | `{name, for: card\|variety, value_type: list\|number\|string\|boolean, assignment?}` |
+| `update_property` | `{code, name, expected_name?}` |
+| `create_property_values` | `{property_code, value}` |
+| `rename_property_value` | `{code, name, property_code?, expected_name?}` |
+| `set_property_values` | `{object_type: product\|variety, object_id, property_code, value_code\|value_uuid\|value\|clear, expected_value_code?}` |
+| `assign_property_to_groups` | `{property_code, group_codes, assigned?}` (register not in the metadata dump: run a dry run first) |
+| `undo_operation(ref, b_dryRunIn)` | operation `"17"` or one row `"17.3"` |
+
+Rules: groups listed in `Connection.catalog_forbidden_codes` (default `00000004525`, `00000004661`, with all subgroups) are never changed (cards, varieties, groups),
+except that a property value's caption may be edited; nothing is deleted, only marked; each write goes to the journal (`catalog_journal_path`, JSON lines:
+operation, time, object, old and new value, database) and `undo_operation` restores the old value only if nobody changed the object since.
+`catalog_time_budget` (seconds) makes a long batch return the rest as `not_processed`. Read-only snapshot: `oneCInteraction.catalog_snapshot.iter_snapshot(conn)`.
+
 ## Usage Example
 
 ### Complete Workflow (Fetching Products and Creating an Order)

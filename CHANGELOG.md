@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 (not released yet)
+
+### Added: catalog editing (`connection.catalog`)
+Batch tools for migrating a catalog, all with `dry_run=True` by default (rows show was/will be), up to 200 rows per call, a status per row
+(`changed` / `would_change` / `skipped` / `conflict` / `forbidden` / `error`), an optional `expected_*` old value per row (`conflict` when the base differs),
+forbidden groups (`Connection.catalog_forbidden_codes`, with subgroups), codes/UUIDs instead of names, a journal with undo, and no deletion (only the deletion mark):
+`create_group`, `update_group`, `move_products`, `set_deletion_mark`, `create_property`, `update_property`, `create_property_values`,
+`rename_property_value`, `set_property_values`, `assign_property_to_groups`, `undo_operation`, `journal_view`.
+`oneCInteraction.catalog_snapshot.iter_snapshot` reads the catalog "before" (cards, groups, properties, varieties, stock, prices, barcodes) page by page.
+New `Connection` attributes: `catalog_forbidden_codes`, `catalog_journal_path` (JSON lines; memory only when None), `catalog_time_budget`,
+`catalog_property_assignments`, `catalog_assignment_register`; new `Connection.describe_target()` (database without credentials).
+Nothing existing changes. `assign_property_to_groups` is unverified against a real base: the register `НазначенияСвойствОбъектов` is not in the metadata dump.
+
 ## 2.0.0 (not released yet)
 
 Migration notes for projects that use the library. Everything below that is marked *alias* keeps working unchanged.
