@@ -80,13 +80,13 @@ class GoodsDocumentsTestCase(unittest.TestCase):
 
     def test_realization_from_order_uses_compatible_param(self):
         c = conn(read_only=False)
-        c.orders._find_order_ref = lambda x: mref()
+        c.orders.find_order_ref = lambda x: mref()
         c.orders.create_or_post_realization = MagicMock(return_value={
             "success": True, "realization_number": "5", "realization_uuid": "u", "is_posted": False, "already_existed": False})
         r = c.documents.create_realization(s_orderCodeIn="77")
         c.orders.create_or_post_realization.assert_called_once_with("77", post_existing_draft=False, b_postIn=False)
         self.assertEqual(r.s_number, "5")
-        c.orders._find_order_ref = lambda x: None
+        c.orders.find_order_ref = lambda x: None
         with self.assertRaises(ValidationError):
             c.documents.create_realization(s_orderCodeIn="0")
 
@@ -187,10 +187,10 @@ class OrderReturnPostPrintTestCase(unittest.TestCase):
         c.documents._find_doc = lambda t, i: ref
         d = c.documents.get("РеализацияТоваровУслуг", "5")
         self.assertEqual((d["number"], d["posted"], d["header"]["Контрагент"], d["tables"]["Товары"][0]["Количество"]), ("5", True, "К", 2))
-        c.orders._print_document_object = MagicMock(return_value=b"%PDF")
+        c.orders.print_document = MagicMock(return_value=b"%PDF")
         self.assertEqual(c.documents.print("РеализацияТоваровУслуг", "5", "Накладная"), b"%PDF")
-        self.assertEqual(c.orders._print_document_object.call_args[0][1][0], "Накладная")
-        c.orders._print_document_object = MagicMock(return_value=None)
+        self.assertEqual(c.orders.print_document.call_args[0][1][0], "Накладная")
+        c.orders.print_document = MagicMock(return_value=None)
         with self.assertRaises(OneCError):
             c.documents.print("РеализацияТоваровУслуг", "5")
         with self.assertRaises(ValidationError):

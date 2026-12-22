@@ -134,7 +134,7 @@ class DocumentsManager:
         with self.c_connection.lock:
             c_ref = self._find_doc(s_docTypeIn, s_idIn)
             l_forms = ([s_formIn] if s_formIn else []) + _PRINT_FORMS.get(self._doc_name(s_docTypeIn), [])
-            c_pdf = self.c_connection.orders._print_document_object(c_ref.GetObject(), l_forms)
+            c_pdf = self.c_connection.orders.print_document(c_ref.GetObject(), l_forms)
         if not c_pdf:
             raise OneCError(f"Не вдалося сформувати PDF для {s_docTypeIn} '{s_idIn}' (форми: {', '.join(l_forms)}).")
         return c_pdf
@@ -209,7 +209,7 @@ class DocumentsManager:
                 if "-" in s_char and len(s_char) == 36:
                     c_char = self._try(c_planIn, lambda: self.c_connection.find_by_uuid("ХарактеристикиНоменклатуры", s_char, "Характеристику")) or c_char
                 else:
-                    c_char = self.c_connection.orders._resolve_characteristic(c_nom, s_char)
+                    c_char = self.c_connection.orders.resolve_characteristic(c_nom, s_char)
                 if c_char.IsEmpty():
                     c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): характеристику '{s_char}' не знайдено.")
             n_disc = float(d.get("discount", 0) or 0)
@@ -339,7 +339,7 @@ class DocumentsManager:
             c_plan = structures.WriteResult("create_realization_from_order", b_dryRunIn, d_fields={"order": s_orderCodeIn})
             with self.c_connection.lock:
                 self.c_connection.require_connection()
-                if self.c_connection.orders._find_order_ref(s_orderCodeIn) is None:
+                if self.c_connection.orders.find_order_ref(s_orderCodeIn) is None:
                     c_plan.l_errors.append(f"Замовлення '{s_orderCodeIn}' не знайдено.")
                 if c_plan.l_errors or b_dryRunIn:
                     return _fail(c_plan)

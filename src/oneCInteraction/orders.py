@@ -198,10 +198,10 @@ class OrdersManager:
                 # 2. Second priority: Fallback to text search
                 if c_charRef is None or c_charRef.IsEmpty():
                     log_sys(f"Trying to get nomenclature characteristic by text ({s_itemProp})")
-                    c_charRef = self._resolve_characteristic(c_nomRef, s_itemProp)
+                    c_charRef = self.resolve_characteristic(c_nomRef, s_itemProp)
                     if c_charRef.IsEmpty() and s_itemProp_vals and s_itemProp_vals != s_itemProp:
                         log_sys(f"Trying fallback characteristic search by values only ({s_itemProp_vals})")
-                        c_charRef = self._resolve_characteristic(c_nomRef, s_itemProp_vals)
+                        c_charRef = self.resolve_characteristic(c_nomRef, s_itemProp_vals)
                 
                 # Fetch price
                 log_sys("Trying to get nomenclature price...")
@@ -658,7 +658,7 @@ class OrdersManager:
         except Exception as e:
             raise OneCError(f"Error occurred while updating order {c_orderObjIn.n_orderCode}: {e}") from e
 
-    def _resolve_characteristic(self, c_nomRef, s_itemProp: str):
+    def resolve_characteristic(self, c_nomRef, s_itemProp: str):
         """
         Resolves the 1C characteristic reference (ХарактеристикаНоменклатуры) for a given
         nomenclature and characteristic string.
@@ -769,7 +769,7 @@ class OrdersManager:
         log_sys(f"Characteristic '{s_cleanProp}' NOT found in 1C for nomenclature '{s_nomName}'", 1)
         return self.c_v8.Catalogs.ХарактеристикиНоменклатуры.EmptyRef()
 
-    def _find_order_ref(self, order_identifier: str):
+    def find_order_ref(self, order_identifier: str):
         """Helper to find a 1C ЗаказПокупателя reference by UUID or document number."""
         if not self.c_v8:
             return None
@@ -785,7 +785,7 @@ class OrdersManager:
                 if not c_ref.IsEmpty():
                     return c_ref
             except Exception as e:
-                log_sys(f"_find_order_ref: Failed resolving by UUID '{clean_id}': {e}", 1)
+                log_sys(f"find_order_ref: Failed resolving by UUID '{clean_id}': {e}", 1)
 
         # 2. Try by document number (query latest first)
         try:
@@ -803,7 +803,7 @@ class OrdersManager:
                 sel.Next()
                 return sel.Ref
         except Exception as q_err:
-            log_sys(f"_find_order_ref: Query by number failed: {q_err}", 1)
+            log_sys(f"find_order_ref: Query by number failed: {q_err}", 1)
 
         # 3. Fallback to FindByNumber directly
         try:
@@ -812,7 +812,7 @@ class OrdersManager:
             if not c_ref.IsEmpty():
                 return c_ref
         except Exception as fb_err:
-            log_sys(f"_find_order_ref: FindByNumber failed: {fb_err}", 1)
+            log_sys(f"find_order_ref: FindByNumber failed: {fb_err}", 1)
 
         return None
 
@@ -843,7 +843,7 @@ class OrdersManager:
                 except Exception:
                     pass
 
-    def _print_document_object(self, c_docObj, candidate_template_names: list) -> Optional[bytes]:
+    def print_document(self, c_docObj, candidate_template_names: list) -> Optional[bytes]:
         """Helper to execute Печать() on a 1C document object with candidate template names."""
         if not c_docObj or not self.c_v8:
             return None
@@ -898,14 +898,14 @@ class OrdersManager:
         """
         Generates and returns PDF bytes for the invoice (Рахунок на оплату) of a customer order.
         """
-        c_orderRef = self._find_order_ref(order_identifier)
+        c_orderRef = self.find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
             raise NotFoundError(f"print_order_invoice_pdf: Order '{order_identifier}' not found in 1C.")
 
         try:
             c_orderObj = c_orderRef.GetObject()
             candidates = ["СчетЗаказ", "Счет", "СчетНаОплату", "ЗаказПокупателя"]
-            pdf_bytes = self._print_document_object(c_orderObj, candidates)
+            pdf_bytes = self.print_document(c_orderObj, candidates)
             if pdf_bytes:
                 return pdf_bytes
             raise OneCError(f"print_order_invoice_pdf: Could not generate invoice PDF for order '{order_identifier}'")
@@ -920,7 +920,7 @@ class OrdersManager:
         Generates and returns PDF bytes for the delivery note (Видаткова накладна)
         from the linked 1C document РеализацияТоваровУслуг.
         """
-        c_orderRef = self._find_order_ref(order_identifier)
+        c_orderRef = self.find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
             raise NotFoundError(f"print_delivery_note_pdf: Order '{order_identifier}' not found in 1C.")
 
@@ -962,7 +962,7 @@ class OrdersManager:
         try:
             c_realizeObj = c_realizeRef.GetObject()
             candidates = ["Накладная", "РасходнаяНакладная", "РеализацияТоваровУслуг"]
-            pdf_bytes = self._print_document_object(c_realizeObj, candidates)
+            pdf_bytes = self.print_document(c_realizeObj, candidates)
             if pdf_bytes:
                 return pdf_bytes
             raise OneCError(f"print_delivery_note_pdf: Could not generate delivery note PDF for order '{order_identifier}'")
@@ -985,7 +985,7 @@ class OrdersManager:
         if not self.c_v8:
             return {"success": False, "error": "No connection to 1C"}
 
-        c_orderRef = self._find_order_ref(order_identifier)
+        c_orderRef = self.find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
             log_sys(f"create_or_post_realization: Order '{order_identifier}' not found in 1C.", 1)
             return {"success": False, "error": f"Order '{order_identifier}' not found in 1C"}
@@ -1150,7 +1150,7 @@ class OrdersManager:
         if not self.c_v8:
             return {"success": False, "error": "No connection to 1C"}
 
-        c_orderRef = self._find_order_ref(order_identifier)
+        c_orderRef = self.find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
             log_sys(f"create_or_post_invoice: Order '{order_identifier}' not found in 1C.", 1)
             return {"success": False, "error": f"Order '{order_identifier}' not found in 1C"}
@@ -1271,14 +1271,14 @@ class OrdersManager:
         Generates and returns PDF bytes for the Customer Order form (Бланк замовлення покупця)
         from the 1C ЗаказПокупателя document.
         """
-        c_orderRef = self._find_order_ref(order_identifier)
+        c_orderRef = self.find_order_ref(order_identifier)
         if not c_orderRef or c_orderRef.IsEmpty():
             raise NotFoundError(f"print_order_pdf: Order '{order_identifier}' not found in 1C.")
 
         try:
             c_orderObj = c_orderRef.GetObject()
             candidates = ["ЗаказПокупателя", "Заказ", "СчетЗаказ", "Счет"]
-            pdf_bytes = self._print_document_object(c_orderObj, candidates)
+            pdf_bytes = self.print_document(c_orderObj, candidates)
             if pdf_bytes:
                 return pdf_bytes
             raise OneCError(f"print_order_pdf: Could not generate order PDF for order '{order_identifier}'")
@@ -1286,3 +1286,8 @@ class OrdersManager:
             raise
         except Exception as e:
             raise OneCError(f"print_order_pdf: Exception during order PDF generation for '{order_identifier}': {e}") from e
+
+    # pre-2.0 private names, still used by consumer projects
+    _find_order_ref = find_order_ref
+    _resolve_characteristic = resolve_characteristic
+    _print_document_object = print_document

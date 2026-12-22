@@ -107,3 +107,30 @@ class InfraTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SanitizeSelectHardeningTestCase(unittest.TestCase):
+    def test_comment_marker_inside_literal_is_not_a_comment(self):
+        s = sanitize_select('ВЫБРАТЬ "http://x" КАК U ИЗ Б', 5)
+        self.assertIn('"http://x"', s)
+        self.assertIn("ПЕРВЫЕ 5", s)
+
+    def test_real_comment_removed(self):
+        self.assertNotIn("DROP", sanitize_select("ВЫБРАТЬ А ИЗ Б // DROP everything\n", 5))
+
+    def test_keyword_inside_literal_is_allowed_but_outside_is_not(self):
+        sanitize_select('ВЫБРАТЬ "DELETE" КАК D ИЗ Б', 5)
+        with self.assertRaises(ValidationError):
+            sanitize_select("ВЫБРАТЬ А ИЗ Б // x\nПОМЕСТИТЬ Т", 5)
+
+    def test_every_union_part_is_limited(self):
+        s = sanitize_select("ВЫБРАТЬ А ИЗ Б ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ РАЗЛИЧНЫЕ В ИЗ Г ОБЪЕДИНИТЬ ВЫБРАТЬ ПЕРВЫЕ 100 Д ИЗ Е", 7)
+        self.assertEqual(s.count("ПЕРВЫЕ 7"), 3)
+
+    def test_subquery_is_left_alone(self):
+        s = sanitize_select("ВЫБРАТЬ А ИЗ (ВЫБРАТЬ Б КАК А ИЗ В) КАК Т", 7)
+        self.assertEqual(s.count("ПЕРВЫЕ"), 1)
+
+    def test_unclosed_literal_rejected(self):
+        with self.assertRaises(ValidationError):
+            sanitize_select('ВЫБРАТЬ "abc ИЗ Б', 5)

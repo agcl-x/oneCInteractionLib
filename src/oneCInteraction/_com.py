@@ -62,29 +62,75 @@ def uuid_of(c_v8, c_refIn) -> str:
     return str(c_v8.String(c_refIn.UUID())).lower()
 
 
-_RE_STRINGS = re.compile(r'"[^"]*"')
-_RE_COMMENTS = re.compile(r"//[^\n]*")
 _RE_FORBIDDEN = re.compile(
     r"\b(УНИЧТОЖИТЬ|УДАЛИТЬ|ПОМЕСТИТЬ|DROP|DELETE|INTO|PUT|ИНДЕКСИРОВАТЬ|INDEX)\b", re.IGNORECASE)
 _RE_SELECT_HEAD = re.compile(
-    r"^\s*(ВЫБРАТЬ|SELECT)(\s+(РАЗРЕШЕННЫЕ|ALLOWED))?(\s+(РАЗЛИЧНЫЕ|DISTINCT))?(\s+(ПЕРВЫЕ|TOP)\s+(\d+))?",
+    r"(ВЫБРАТЬ|SELECT)(\s+(РАЗРЕШЕННЫЕ|ALLOWED))?(\s+(РАЗЛИЧНЫЕ|DISTINCT))?(\s+(ПЕРВЫЕ|TOP)\s+(\d+))?",
     re.IGNORECASE)
+_RE_UNION = re.compile(r"(ОБЪЕДИНИТЬ|UNION)(\s+(ВСЕ|ALL))?\s*$", re.IGNORECASE)
+
+
+def _strip_comments_mask_strings(s_in: str):
+    """Single left-to-right pass: returns (text without // comments, same text with string literals blanked).
+    String literals are scanned first, so '//' inside "http://x" is not a comment; "" inside a literal is an escaped quote."""
+    l_clean, l_masked, i, n = [], [], 0, len(s_in)
+    while i < n:
+        ch = s_in[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if s_in[j] == '"':
+                    if j + 1 < n and s_in[j + 1] == '"':
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                raise ValidationError("Незакритий рядковий літерал у запиті.")
+            l_clean.append(s_in[i:j + 1])
+            l_masked.append('"' + "x" * (j - i - 1) + '"')
+            i = j + 1
+        elif ch == "/" and s_in.startswith("//", i):
+            j = s_in.find("\n", i)
+            i = n if j < 0 else j   # keep the newline
+        else:
+            l_clean.append(ch)
+            l_masked.append(ch)
+            i += 1
+    return "".join(l_clean), "".join(l_masked)
 
 
 def sanitize_select(s_queryIn: str, n_limitIn: int) -> str:
-    """Accepts exactly one SELECT; rejects writes/temp tables/multiple queries; forces TOP n_limitIn on the first SELECT."""
-    s_clean = _RE_COMMENTS.sub("", s_queryIn or "")
-    s_noStr = _RE_STRINGS.sub('""', s_clean)
-    m = _RE_SELECT_HEAD.match(s_noStr)
-    if not m:
+    """Accepts exactly one SELECT; rejects writes/temp tables/multiple queries; forces TOP n_limitIn on the main SELECT
+    and on every part joined by UNION (ОБЪЕДИНИТЬ), so the 1C server never builds more than n_limitIn rows per part."""
+    s_clean, s_masked = _strip_comments_mask_strings(s_queryIn or "")
+    if not _RE_SELECT_HEAD.match(s_masked.lstrip()):
         raise ValidationError("Дозволені лише запити, що починаються з ВЫБРАТЬ (SELECT).")
-    if ";" in s_noStr:
+    if ";" in s_masked:
         raise ValidationError("Кілька запитів через ';' заборонені.")
-    m_bad = _RE_FORBIDDEN.search(s_noStr)
+    m_bad = _RE_FORBIDDEN.search(s_masked)
     if m_bad:
         raise ValidationError(f"Заборонене ключове слово в запиті: {m_bad.group(1)}.")
-    s_head = (m.group(1) + (m.group(2) or "") + (m.group(4) or "")
-              + f" ПЕРВЫЕ {min(int(m.group(8)), n_limitIn) if m.group(8) else n_limitIn}")
-    # head is matched on s_noStr, but string literals are same-length-agnostic only before the head, so re-match on s_clean
-    m2 = _RE_SELECT_HEAD.match(s_clean)
-    return s_head + s_clean[m2.end():]
+    # find the top-level SELECT heads: the first one and every one that follows ОБЪЕДИНИТЬ [ВСЕ]
+    l_heads, n_depth, i = [], 0, 0
+    while i < len(s_masked):
+        ch = s_masked[i]
+        if ch == "(":
+            n_depth += 1
+        elif ch == ")":
+            n_depth -= 1
+        elif n_depth == 0 and (i == 0 or not (s_masked[i - 1].isalnum() or s_masked[i - 1] == "_")):
+            m = _RE_SELECT_HEAD.match(s_masked, i)
+            if m and (not l_heads or _RE_UNION.search(s_masked[:i])) and (not l_heads or l_heads[-1][1] <= i):
+                l_heads.append((i, m.end(), m))
+                i = m.end()
+                continue
+        i += 1
+    s_out, n_pos = [], 0
+    for n_start, n_end, m in l_heads:
+        n_top = min(int(m.group(8)), n_limitIn) if m.group(8) else n_limitIn
+        s_head = m.group(1) + (m.group(2) or "") + (m.group(4) or "") + f" ПЕРВЫЕ {n_top}"
+        s_out += [s_clean[n_pos:n_start], s_head]
+        n_pos = n_end
+    s_out.append(s_clean[n_pos:])
+    return "".join(s_out)

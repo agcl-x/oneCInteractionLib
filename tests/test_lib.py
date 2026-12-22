@@ -10,7 +10,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 
 def test_legacy_contract():
-    """Pre-1.6 contract: structures, connection strings and legacy managers returning empty values without a connection."""
+    """1.x contract (Connection(legacy_errors=True), the transition switch): structures, connection strings and legacy managers returning empty values without a connection."""
     from datetime import datetime
     from oneCInteraction import Connection, Customer, Order, OrderItem, Nomenclature, Variety, Price, Characteristic, Property, Group, Category, DiscountGroup
     from oneCInteraction.log import log_sys, LOGS_DIR
@@ -123,7 +123,7 @@ def test_legacy_contract():
     assert len(c_dg.l_nomenclatures) == 1
     print("Success: DiscountGroup instantiated.")
     
-    c_conn = Connection(s_oneCDatabasePathIn="test_db", s_usernameIn="admin", s_passwordIn="pass")
+    c_conn = Connection(s_oneCDatabasePathIn="test_db", s_usernameIn="admin", s_passwordIn="pass", legacy_errors=True)
     print("Success: Connection class instantiated.")
     
     # Test Server Connection instantiation & Factory methods
@@ -147,6 +147,7 @@ def test_legacy_contract():
     
     # Test OrdersManager when connection is not active
     assert c_conn.orders.get_by_date(datetime.now()) == []
+    c_conn.read_only = False  # legacy writers raise ReadOnlyError in read_only mode; here we test "no connection"
     assert c_conn.orders.push(c_order) == ""
     print("Success: OrdersManager.get_by_date and push tested with no active connection.")
     
@@ -173,6 +174,7 @@ def test_legacy_contract():
     cust_res = c_conn.customers.get("CUST001")
     assert cust_res is None, f"Expected None since connection is not active, got {cust_res}"
 
+    c_conn.read_only = False
     cust_create_res = c_conn.customers.create(c_cust)
     assert cust_create_res == "", f"Expected empty string since connection is not active, got {cust_create_res}"
     print("Success: CustomersManager.get and create tested with no active connection.")
