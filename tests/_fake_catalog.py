@@ -1,0 +1,198 @@
+"""In-memory stand-in for catalog_com.ComGateway: a tiny catalog with groups, cards, properties, values and varieties."""
+import copy
+
+from _fakes import make_conn
+from oneCInteraction.catalog_edit import CatalogEditManager
+from oneCInteraction.errors import NotFoundError, OneCError
+
+
+def _g(u, code, name, parent="", deleted=False):
+    return {"uuid": u, "code": code, "name": name, "parent_uuid": parent, "is_group": True, "deleted": deleted}
+
+
+def _p(u, code, name, parent, deleted=False):
+    return {"uuid": u, "code": code, "name": name, "parent_uuid": parent, "is_group": False, "deleted": deleted}
+
+
+def _val(u, code, name, owner, deleted=False):
+    return {"uuid": u, "code": code, "name": name, "owner_uuid": owner, "deleted": deleted}
+
+
+def _var(u, code, name, owner, deleted=False, is_product=True):
+    return {"uuid": u, "code": code, "name": name, "owner_uuid": owner, "owner_is_product": is_product, "deleted": deleted}
+
+
+def _prop(u, code, name, asg, asg_name, deleted=False):
+    return {"uuid": u, "code": code, "name": name, "assignment_uuid": asg, "assignment_name": asg_name, "deleted": deleted}
+
+
+class FakeGateway:
+    def __init__(self):
+        self.nodes = {
+            "nomenclature": {n["uuid"]: n for n in [
+                _g("g-shoes", "00000000001", "Взуття"), _g("g-sneak", "00000000002", "Кросівки", "g-shoes"),
+                _g("g-empty", "00000000003", "Порожня", "g-shoes"), _g("g-other", "00000000004", "Інше"),
+                _g("g-forb", "00000004525", "Заборонена"), _g("g-forb-sub", "00000004530", "Заборонена підгрупа", "g-forb"),
+                _g("g-forb2", "00000004661", "Заборонена 2"),
+                _p("p1", "00000010001", "Кросівки 1", "g-sneak"), _p("p2", "00000010002", "Кросівки 2", "g-sneak"),
+                _p("p3", "00000010003", "Кросівки 3", "g-sneak"), _p("p-forb", "00000019999", "Заборонена картка", "g-forb-sub"),
+                _p("pv", "00000010010", "Товар з варіаціями", "g-sneak"), _p("pv2", "00000010011", "Інший товар", "g-sneak"),
+                _p("pv3", "00000010012", "Товар з дублем", "g-sneak"), _p("pv-forb", "00000019998", "Заборонений з варіаціями", "g-forb")]},
+            "variety": {n["uuid"]: n for n in [
+                _var("var-1", "00000000101", "Розмір: M", "pv"), _var("var-2", "00000000102", "Розмір: L", "pv"),
+                _var("var-3", "00000000103", "Розмір: M", "pv2"),
+                _var("var-4", "00000000104", "Розмір: M", "pv3"), _var("var-5", "00000000105", "Розмір: M", "pv3"),
+                _var("var-forb", "00000000106", "Розмір: M", "pv-forb"), _var("var-shared", "00000000107", "Розмір: L", "kind-1", is_product=False)]},
+            "value": {n["uuid"]: n for n in [
+                _val("v947", "000000947", "M", "pr-size"), _val("v066", "000000066", "M", "pr-size"), _val("v067", "000000067", "L", "pr-size"),
+                _val("vred", "000000001", "Червоний", "pr-color"), _val("vblue", "000000002", "Синій", "pr-color"),
+                _val("vold", "000000003", "Старий", "pr-color", deleted=True), _val("vsize2", "000000010", "M", "pr-size2")]},
+            "property": {n["uuid"]: n for n in [
+                _prop("pr-color", "000000001", "Колір", "a-card", "Номенклатура"), _prop("pr-size", "000000004", "Розмір", "a-var", "Характеристики"),
+                _prop("pr-size2", "000000005", "Розмір", "a-card", "Номенклатура"), _prop("pr-weight", "000000006", "Вага", "a-card", "Номенклатура"),
+                _prop("pr-attr", "000000029", "Атрибут", "a-card", "Номенклатура")]},
+        }
+        self.kinds = {"pr-color": "catalog", "pr-size": "catalog", "pr-size2": "catalog", "pr-weight": "number", "pr-attr": "catalog"}
+        self.reg = {}                       # (object uuid, property uuid) -> value
+        self.assignments = {("pr-color", "g-sneak")}
+        self.created = 0
+        self.writes = []                    # every write, for "dry run changes nothing" checks
+        self.fail_on = None                 # (method, argument) that raises
+        self.n_codes = {"group": 100, "value": 500, "property": 200}
+        for u, pr, v in [("var-1", "pr-size", "v947"), ("var-2", "pr-size", "v067"), ("var-3", "pr-size", "v066"),
+                         ("var-4", "pr-size", "v947"), ("var-5", "pr-size", "v066"), ("var-forb", "pr-size", "v947"), ("var-shared", "pr-size", "v067"),
+                         ("p1", "pr-color", "vred"), ("p-forb", "pr-color", "vred")]:
+            self.reg[(u, pr)] = self._desc(v)
+        self.reg[("p2", "pr-weight")] = 42.0
+        self.usage_override = {}
+
+    def _desc(self, u):
+        v = self.nodes["value"][u]
+        return {"uuid": v["uuid"], "code": v["code"], "name": v["name"]}
+
+    def _kind_of(self, u):
+        return next(k for k in ("nomenclature", "variety") if u in self.nodes[k])
+
+    def _fail(self, method, arg=None):
+        if self.fail_on and self.fail_on[0] == method and (self.fail_on[1] in (None, arg)):
+            raise OneCError(f"boom in {method}")
+
+    # ---- reading -------------------------------------------------------
+    def groups(self):
+        return [copy.deepcopy(n) for n in self.nodes["nomenclature"].values() if n["is_group"]]
+
+    def nodes_by_uuid(self, kind, uuids):
+        return {u: copy.deepcopy(self.nodes[kind][u]) for u in uuids if u in self.nodes[kind]}
+
+    def nodes_by_codes(self, kind, codes):
+        out = {}
+        for n in self.nodes[kind].values():
+            if n["code"] in codes:
+                out.setdefault(n["code"], []).append(copy.deepcopy(n))
+        return out
+
+    def has_living_children(self, g):
+        return any(n["parent_uuid"] == g and not n["deleted"] for n in self.nodes["nomenclature"].values())
+
+    def properties_all(self):
+        return [copy.deepcopy(n) for n in self.nodes["property"].values()]
+
+    def property_kind(self, u):
+        return self.kinds.get(u, "catalog")
+
+    def values_of(self, p):
+        return [copy.deepcopy(n) for n in self.nodes["value"].values() if n["owner_uuid"] == p]
+
+    def object_props(self, kind, uuids):
+        out = {u: [] for u in uuids}
+        for (o, pr), v in self.reg.items():
+            if o in out:
+                n = self.nodes["property"][pr]
+                out[o].append({"prop_uuid": pr, "prop_code": n["code"], "prop_name": n["name"], "value": copy.deepcopy(v)})
+        return out
+
+    def varieties_with_props(self, owner):
+        out = []
+        for n in self.nodes["variety"].values():
+            if n["owner_uuid"] == owner and not n["deleted"]:
+                d = copy.deepcopy(n)
+                d["props"] = [{"prop_uuid": p["prop_uuid"], "prop_name": p["prop_name"], "value": p["value"]} for p in self.object_props("variety", [n["uuid"]])[n["uuid"]]]
+                out.append(d)
+        return out
+
+    def value_usage(self, value_uuid, forbidden):
+        if value_uuid in self.usage_override:
+            return self.usage_override[value_uuid]
+        d = {"cards": 0, "varieties": 0, "other": 0, "cards_forbidden": 0, "varieties_forbidden": 0}
+        for (o, pr), v in self.reg.items():
+            if isinstance(v, dict) and v["uuid"] == value_uuid:
+                k = self._kind_of(o)
+                d["cards" if k == "nomenclature" else "varieties"] += 1
+                par = self.nodes["nomenclature"][o]["parent_uuid"] if k == "nomenclature" else self.nodes["nomenclature"][self.nodes["variety"][o]["owner_uuid"]]["parent_uuid"]
+                if par in forbidden:
+                    d["cards_forbidden" if k == "nomenclature" else "varieties_forbidden"] += 1
+        return d
+
+    # ---- writing -------------------------------------------------------
+    def set_attr(self, kind, uuid, attr, value):
+        self._fail("set_attr", attr)
+        self.writes.append(("set_attr", kind, uuid, attr, value))
+        n = self.nodes[kind][uuid]
+        if attr == "name":
+            n["name"] = value
+        elif attr == "parent":
+            n["parent_uuid"] = value
+        elif attr == "deletion_mark":
+            n["deleted"] = bool(value)
+
+    def _new(self, kind, base, **kw):
+        self.created += 1
+        n = {"uuid": f"new-{self.created}", **base, **kw}
+        self.nodes[kind][n["uuid"]] = n
+        return copy.deepcopy(n)
+
+    def create_group(self, name, parent):
+        self.writes.append(("create_group", name, parent))
+        self.n_codes["group"] += 1
+        return self._new("nomenclature", {"code": f"0000000{self.n_codes['group']}", "name": name, "parent_uuid": parent, "is_group": True, "deleted": False})
+
+    def create_value(self, prop, name):
+        self.writes.append(("create_value", prop, name))
+        self.n_codes["value"] += 1
+        return self._new("value", {"code": f"000000{self.n_codes['value']}", "name": name, "owner_uuid": prop, "deleted": False})
+
+    def create_property(self, name, vtype, template):
+        self.writes.append(("create_property", name, vtype, template))
+        self.n_codes["property"] += 1
+        t = self.nodes["property"][template]
+        n = self._new("property", {"code": f"000000{self.n_codes['property']}", "name": name, "assignment_uuid": t["assignment_uuid"],
+                                   "assignment_name": t["assignment_name"], "deleted": False})
+        self.kinds[n["uuid"]] = "catalog" if vtype == "list" else vtype
+        return n
+
+    def set_object_value(self, kind, uuid, prop, value):
+        self._fail("set_object_value", prop)
+        self.writes.append(("set_object_value", uuid, prop, value))
+        if value is None:
+            self.reg.pop((uuid, prop), None)
+        else:
+            self.reg[(uuid, prop)] = copy.deepcopy(value) if not isinstance(value, dict) else self._desc(value["uuid"])
+
+    def assignment_groups(self, prop):
+        return [g for p, g in self.assignments if p == prop]
+
+    def set_assignment(self, prop, group, on):
+        self.writes.append(("set_assignment", prop, group, on))
+        (self.assignments.add if on else self.assignments.discard)((prop, group))
+
+
+def make_catalog(read_only=False, **kw):
+    """(connection, gateway): a connection whose `catalog` manager works on the in-memory gateway."""
+    conn = make_conn(read_only=read_only)
+    gw = FakeGateway()
+    conn.catalog = CatalogEditManager(conn, gw)
+    conn.catalog_property_assignments = kw.get("assignments", {})
+    return conn, gw
+
+
+__all__ = ["make_catalog", "FakeGateway", "NotFoundError"]

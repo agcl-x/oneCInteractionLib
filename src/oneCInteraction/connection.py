@@ -16,6 +16,8 @@ from .discounts import DiscountsManager
 from .properties import PropertiesManager
 from .analytics import AnalyticsManager
 from .documents import DocumentsManager
+from .catalog_edit import CatalogEditManager
+from .catalog_journal import Journal
 
 
 def mask_connection_string(s_conn: str) -> str:
@@ -172,6 +174,14 @@ class Connection:
         self.s_organisation_code = ""
         self.b_write_load_fallback = False  # see _write_in_load_mode
         self.sl_price_types = ["Розничная", "Оптовая", "Закупочная"]
+        # Catalog editing (connection.catalog): groups whose cards/varieties may not be changed (codes, with all subgroups),
+        # where the journal lives (None = memory only), seconds a batch may run before the rest is returned as 'not_processed'.
+        self.catalog_forbidden_codes = ("00000004525", "00000004661")
+        self.catalog_journal_path = None
+        self.catalog_time_budget = None
+        self.catalog_property_assignments = {}      # {'card': 'assignment name', 'variety': '...'} for create_property
+        self.catalog_assignment_register = {"name": "НазначенияСвойствОбъектов", "property": "Свойство", "object": "Объект"}
+        self._catalog_journal = None
 
         # Managers (Composition)
         self.nomenclature = NomenclatureManager(self)
@@ -184,6 +194,7 @@ class Connection:
         self.properties = PropertiesManager(self)
         self.analytics = AnalyticsManager(self)
         self.documents = DocumentsManager(self)
+        self.catalog = CatalogEditManager(self)
 
     @classmethod
     def create_file(
@@ -226,6 +237,20 @@ class Connection:
             read_only=read_only,
             legacy_errors=legacy_errors
         )
+
+    @property
+    def catalog_journal(self) -> Journal:
+        """Journal of catalog edits (created on first use; a file when catalog_journal_path is set)."""
+        if self._catalog_journal is None or self._catalog_journal.s_path != (self.catalog_journal_path or None):
+            self._catalog_journal = Journal(self.catalog_journal_path)
+        return self._catalog_journal
+
+    def describe_target(self) -> str:
+        """Which database this connection points to, without credentials: 'file:<path>' or 'server:<cluster>/<name>'.
+        Written to the journal and shown by the MCP health tool, so a copy and the live base cannot be mixed up."""
+        if self.s_server:
+            return f"server:{self.s_server}/{self.s_database_name}"
+        return f"file:{self.s_oneCDatabasePath}"
 
     @property
     def s_connection_string(self) -> str:

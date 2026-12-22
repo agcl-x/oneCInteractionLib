@@ -1,0 +1,285 @@
+"""COM gateway for catalog editing: the only place that talks to 1C for `CatalogEditManager`.
+
+Nodes are plain dicts (JSON-friendly). Kinds: 'nomenclature' (cards and groups), 'variety' (ХарактеристикиНоменклатуры),
+'value' (Справочник.ЗначенияСвойствОбъектов, owner = property), 'property' (ПВХ.СвойстваОбъектов).
+Metadata names come from the 1Cv8.cf dump of УТ для України 2.3 (УТ 10.3); the register НазначенияСвойствОбъектов
+is NOT in that dump, so its fields are probed at run time (see `assignment_schema`)."""
+from ._com import uuid_of
+from .errors import NotFoundError, OneCError, ValidationError
+from .log import log_sys
+
+_KINDS = {
+    "nomenclature": ("Справочник.Номенклатура", "Catalogs", "Номенклатура",
+                     "Родитель AS parentRef, ЭтоГруппа AS IsGroup"),
+    "variety": ("Справочник.ХарактеристикиНоменклатуры", "Catalogs", "ХарактеристикиНоменклатуры",
+                "Владелец AS ownerRef, ВЫБОР КОГДА Владелец ССЫЛКА Справочник.Номенклатура ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ AS OwnerIsProduct"),
+    "value": ("Справочник.ЗначенияСвойствОбъектов", "Catalogs", "ЗначенияСвойствОбъектов", "Владелец AS ownerRef"),
+    "property": ("ПланВидовХарактеристик.СвойстваОбъектов", "ChartsOfCharacteristicTypes", "СвойстваОбъектов",
+                 'НазначениеСвойства AS assignmentRef, ISNULL(НазначениеСвойства.Наименование, "") AS AssignmentName'),
+}
+_REG_VALUES = "РегистрСведений.ЗначенияСвойствОбъектов"
+
+
+def to_node(s_kindIn: str, r: dict) -> dict:
+    d = {"uuid": r.get("uuidRef", ""), "code": str(r.get("Code", "") or "").strip(), "name": str(r.get("Name", "") or ""),
+         "deleted": bool(r.get("Deleted"))}
+    if s_kindIn == "nomenclature":
+        d.update(parent_uuid=r.get("parentRef", "") or "", is_group=bool(r.get("IsGroup")))
+    elif s_kindIn == "variety":
+        d.update(owner_uuid=r.get("ownerRef", "") or "", owner_is_product=bool(r.get("OwnerIsProduct")))
+    elif s_kindIn == "value":
+        d.update(owner_uuid=r.get("ownerRef", "") or "")
+    elif s_kindIn == "property":
+        d.update(assignment_uuid=r.get("assignmentRef", "") or "", assignment_name=str(r.get("AssignmentName", "") or ""))
+    return d
+
+
+def value_desc(r: dict):
+    """Value descriptor of a register row: {'uuid','code','name'} for a catalog value, a scalar, or None (empty)."""
+    if r.get("valRef"):
+        return {"uuid": r["valRef"], "code": str(r.get("ValCode", "") or "").strip(), "name": str(r.get("ValText", "") or "")}
+    v = r.get("Val")
+    return None if v is None or v == "" else v
+
+
+class ComGateway:
+    """Real 1C access. One instance per Connection; all methods must run in the connection's COM thread."""
+
+    def __init__(self, c_connectionIn):
+        self.conn = c_connectionIn
+        self._refs = {}
+
+    @property
+    def c_v8(self):
+        return self.conn.require_connection()
+
+    # ---- helpers -------------------------------------------------------
+    def _q(self, s_textIn: str, d_paramsIn: dict = None, n_limitIn: int = 10000) -> list:
+        return self.conn.query_rows(s_textIn, d_paramsIn, n_limitIn)
+
+    def _array(self, l_itemsIn):
+        c_arr = self.c_v8.NewObject("Array")
+        for x in l_itemsIn:
+            c_arr.Add(x)
+        return c_arr
+
+    def _mgr(self, s_kindIn: str):
+        _, s_coll, s_name, _ = _KINDS[s_kindIn]
+        return getattr(getattr(self.c_v8, s_coll), s_name)
+
+    def ref(self, s_kindIn: str, s_uuidIn: str):
+        """COM reference by UUID (cached for the connection's life)."""
+        s_key = (s_kindIn, s_uuidIn)
+        if s_key not in self._refs:
+            c_ref = self._mgr(s_kindIn).GetRef(self.c_v8.NewObject("UUID", s_uuidIn))
+            if c_ref is None or c_ref.IsEmpty():
+                raise NotFoundError(f"Об'єкт {s_kindIn} з UUID '{s_uuidIn}' не знайдено.")
+            self._refs[s_key] = c_ref
+        return self._refs[s_key]
+
+    def _cols(self, s_kindIn: str) -> str:
+        return f"Ссылка AS uuidRef, Код AS Code, Наименование AS Name, ПометкаУдаления AS Deleted, {_KINDS[s_kindIn][3]}"
+
+    # ---- reading nodes -------------------------------------------------
+    def nodes_by_uuid(self, s_kindIn: str, l_uuidsIn: list) -> dict:
+        d_out = {}
+        for i in range(0, len(l_uuidsIn), 200):
+            l_chunk = l_uuidsIn[i:i + 200]
+            l_rows = self._q(f"SELECT {self._cols(s_kindIn)} FROM {_KINDS[s_kindIn][0]} WHERE Ссылка В (&R)",
+                             {"R": self._array([self.ref(s_kindIn, s) for s in l_chunk])})
+            d_out.update({r["uuidRef"]: to_node(s_kindIn, r) for r in l_rows})
+        return d_out
+
+    def nodes_by_codes(self, s_kindIn: str, l_codesIn: list) -> dict:
+        """code -> [nodes] (a code is normally unique, a list lets the caller detect ambiguity)."""
+        d_out = {}
+        for i in range(0, len(l_codesIn), 200):
+            l_rows = self._q(f"SELECT {self._cols(s_kindIn)} FROM {_KINDS[s_kindIn][0]} WHERE Код В (&C)",
+                             {"C": self._array(list(l_codesIn[i:i + 200]))})
+            for r in l_rows:
+                n = to_node(s_kindIn, r)
+                d_out.setdefault(n["code"], []).append(n)
+        return d_out
+
+    def groups(self) -> list:
+        """All groups of the nomenclature tree (also deleted ones; the caller filters)."""
+        return [to_node("nomenclature", r) for r in self._q(
+            f"SELECT {self._cols('nomenclature')} FROM Справочник.Номенклатура WHERE ЭтоГруппа = ИСТИНА")]
+
+    def has_living_children(self, s_groupUuidIn: str) -> bool:
+        return bool(self._q("SELECT TOP 1 Ссылка AS uuidRef FROM Справочник.Номенклатура WHERE Родитель = &G AND ПометкаУдаления = ЛОЖЬ",
+                            {"G": self.ref("nomenclature", s_groupUuidIn)}, 1))
+
+    def properties_all(self) -> list:
+        return [to_node("property", r) for r in self._q(f"SELECT {self._cols('property')} FROM {_KINDS['property'][0]}")]
+
+    def property_kind(self, s_propUuidIn: str) -> str:
+        """'catalog' | 'number' | 'string' | 'boolean' | 'date' (the library's own detection from ТипЗначения)."""
+        return self.conn.properties._value_kind(self.ref("property", s_propUuidIn))
+
+    def values_of(self, s_propUuidIn: str) -> list:
+        return [to_node("value", r) for r in self._q(
+            f"SELECT {self._cols('value')} FROM {_KINDS['value'][0]} WHERE Владелец = &P", {"P": self.ref("property", s_propUuidIn)})]
+
+    def varieties_with_props(self, s_ownerUuidIn: str) -> list:
+        """Living varieties of a product with their property values: [{node..., 'props': [{prop_uuid, prop_name, value}]}]."""
+        l_rows = self._q(
+            "SELECT Х.Ссылка AS uuidRef, Х.Код AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
+            "ИСТИНА AS OwnerIsProduct, З.Свойство AS propRef, З.Свойство.Наименование AS PropName, З.Значение AS Val, "
+            "PRESENTATION(З.Значение) AS ValText, "
+            "ВЫБОР КОГДА З.Значение ССЫЛКА Справочник.ЗначенияСвойствОбъектов ТОГДА З.Значение ИНАЧЕ NULL КОНЕЦ AS valRef, "
+            "ВЫБОР КОГДА З.Значение ССЫЛКА Справочник.ЗначенияСвойствОбъектов ТОГДА З.Значение.Код ИНАЧЕ NULL КОНЕЦ AS ValCode "
+            "FROM Справочник.ХарактеристикиНоменклатуры AS Х LEFT JOIN РегистрСведений.ЗначенияСвойствОбъектов AS З ON З.Объект = Х.Ссылка "
+            "WHERE Х.Владелец = &O AND Х.ПометкаУдаления = ЛОЖЬ", {"O": self.ref("nomenclature", s_ownerUuidIn)}, 10000)
+        d_out = {}
+        for r in l_rows:
+            d = d_out.setdefault(r["uuidRef"], {**to_node("variety", r), "props": []})
+            if r.get("propRef"):
+                d["props"].append({"prop_uuid": r["propRef"], "prop_name": r.get("PropName", ""), "value": value_desc(r)})
+        return list(d_out.values())
+
+    def object_props(self, s_kindIn: str, l_uuidsIn: list) -> dict:
+        """uuid -> [{'prop_uuid','prop_code','prop_name','value'}] for cards or varieties (one query per 200 objects)."""
+        d_out = {u: [] for u in l_uuidsIn}
+        for i in range(0, len(l_uuidsIn), 200):
+            l_chunk = l_uuidsIn[i:i + 200]
+            l_rows = self._q(
+                "SELECT З.Объект AS objRef, З.Свойство AS propRef, З.Свойство.Код AS PropCode, З.Свойство.Наименование AS PropName, "
+                "З.Значение AS Val, PRESENTATION(З.Значение) AS ValText, "
+                "ВЫБОР КОГДА З.Значение ССЫЛКА Справочник.ЗначенияСвойствОбъектов ТОГДА З.Значение ИНАЧЕ NULL КОНЕЦ AS valRef, "
+                "ВЫБОР КОГДА З.Значение ССЫЛКА Справочник.ЗначенияСвойствОбъектов ТОГДА З.Значение.Код ИНАЧЕ NULL КОНЕЦ AS ValCode "
+                "FROM РегистрСведений.ЗначенияСвойствОбъектов AS З WHERE З.Объект В (&O)",
+                {"O": self._array([self.ref(s_kindIn, u) for u in l_chunk])})
+            for r in l_rows:
+                d_out.setdefault(r["objRef"], []).append({"prop_uuid": r["propRef"], "prop_code": str(r.get("PropCode", "") or "").strip(),
+                                                          "prop_name": r.get("PropName", ""), "value": value_desc(r)})
+        return d_out
+
+    def value_usage(self, s_valueUuidIn: str, l_forbiddenGroupUuidsIn: list) -> dict:
+        """How many cards / varieties / other objects carry this value, and how many of them sit in the forbidden groups."""
+        c_v = self.ref("value", s_valueUuidIn)
+
+        def _n(s_extraIn: str, d_extraIn: dict = None) -> int:
+            r = self._q(f"SELECT COUNT(*) AS N FROM {_REG_VALUES} AS З WHERE З.Значение = &V {s_extraIn}", {"V": c_v, **(d_extraIn or {})}, 1)
+            return int(r[0]["N"]) if r else 0
+        n_all = _n("")
+        n_cards = _n("AND З.Объект ССЫЛКА Справочник.Номенклатура")
+        n_vars = _n("AND З.Объект ССЫЛКА Справочник.ХарактеристикиНоменклатуры")
+        d = {"cards": n_cards, "varieties": n_vars, "other": max(n_all - n_cards - n_vars, 0), "cards_forbidden": 0, "varieties_forbidden": 0}
+        if l_forbiddenGroupUuidsIn and (n_cards or n_vars):
+            c_f = self._array([self.ref("nomenclature", u) for u in l_forbiddenGroupUuidsIn])
+            if n_cards:
+                d["cards_forbidden"] = _n("AND З.Объект ССЫЛКА Справочник.Номенклатура AND З.Объект.Родитель В (&F)", {"F": c_f})
+            if n_vars:
+                d["varieties_forbidden"] = _n("AND З.Объект ССЫЛКА Справочник.ХарактеристикиНоменклатуры AND З.Объект.Владелец.Родитель В (&F)", {"F": c_f})
+        return d
+
+    # ---- writing -------------------------------------------------------
+    def set_attr(self, s_kindIn: str, s_uuidIn: str, s_attrIn: str, c_valueIn) -> None:
+        """attr: 'name' | 'parent' (uuid or '' for root; nomenclature only) | 'deletion_mark'. One COM write, no cascade."""
+        c_obj = self.ref(s_kindIn, s_uuidIn).GetObject()
+        if c_obj is None:
+            raise NotFoundError(f"Об'єкт {s_kindIn} '{s_uuidIn}' не знайдено.")
+        if s_attrIn == "name":
+            c_obj.Наименование = c_valueIn
+        elif s_attrIn == "parent":
+            c_obj.Родитель = self.ref("nomenclature", c_valueIn) if c_valueIn else self.c_v8.Catalogs.Номенклатура.EmptyRef()
+        elif s_attrIn == "deletion_mark":
+            c_obj.ПометкаУдаления = bool(c_valueIn)
+        else:
+            raise ValidationError(f"Невідомий реквізит '{s_attrIn}'.")
+        self.conn.com_write(c_obj, f"{s_kindIn} {s_attrIn}")
+
+    def _new_node(self, s_kindIn: str, c_objIn) -> dict:
+        c_ref = c_objIn.Ссылка
+        return {"uuid": uuid_of(self.c_v8, c_ref), "code": str(self.c_v8.String(c_objIn.Код)).strip(), "name": str(c_objIn.Наименование)}
+
+    def create_group(self, s_nameIn: str, s_parentUuidIn: str) -> dict:
+        c_obj = self.c_v8.Catalogs.Номенклатура.CreateFolder()
+        c_obj.Наименование = s_nameIn
+        if s_parentUuidIn:
+            c_obj.Родитель = self.ref("nomenclature", s_parentUuidIn)
+        self.conn.com_write(c_obj, f"групу '{s_nameIn}'")
+        return {**self._new_node("nomenclature", c_obj), "parent_uuid": s_parentUuidIn or "", "is_group": True, "deleted": False}
+
+    def create_value(self, s_propUuidIn: str, s_nameIn: str) -> dict:
+        c_obj = self.c_v8.Catalogs.ЗначенияСвойствОбъектов.CreateItem()
+        c_obj.Владелец = self.ref("property", s_propUuidIn)
+        c_obj.Наименование = s_nameIn
+        self.conn.com_write(c_obj, f"значення '{s_nameIn}'")
+        return {**self._new_node("value", c_obj), "owner_uuid": s_propUuidIn, "deleted": False}
+
+    _TYPES = {"list": "СправочникСсылка.ЗначенияСвойствОбъектов", "number": "Число", "string": "Строка", "boolean": "Булево"}
+
+    def create_property(self, s_nameIn: str, s_valueTypeIn: str, s_templatePropUuidIn: str) -> dict:
+        """New property with the same НазначениеСвойства as an existing one (template). Value type: list|number|string|boolean."""
+        c_obj = self.c_v8.ChartsOfCharacteristicTypes.СвойстваОбъектов.CreateItem()
+        c_obj.Наименование = s_nameIn
+        c_obj.НазначениеСвойства = self.ref("property", s_templatePropUuidIn).НазначениеСвойства
+        c_obj.ТипЗначения = self.c_v8.NewObject("TypeDescription", self._TYPES[s_valueTypeIn])
+        self.conn.com_write(c_obj, f"властивість '{s_nameIn}'")
+        return {**self._new_node("property", c_obj), "deleted": False}
+
+    def set_object_value(self, s_objKindIn: str, s_objUuidIn: str, s_propUuidIn: str, c_valueIn) -> None:
+        """Sets, replaces or (None) clears one property value of a card/variety in РС ЗначенияСвойствОбъектов.
+        c_valueIn: {'uuid': value item} | bool | number | str | None."""
+        c_obj, c_prop = self.ref(s_objKindIn, s_objUuidIn), self.ref("property", s_propUuidIn)
+        c_set = self.c_v8.InformationRegisters.ЗначенияСвойствОбъектов.CreateRecordSet()
+        c_set.Filter.Объект.Set(c_obj)
+        c_set.Filter.Свойство.Set(c_prop)
+        c_set.Read()
+        if c_valueIn is None:
+            c_set.Clear()
+        else:
+            c_val = self.ref("value", c_valueIn["uuid"]) if isinstance(c_valueIn, dict) else c_valueIn
+            if c_set.Count() == 0:
+                c_rec = c_set.Add()
+                c_rec.Объект, c_rec.Свойство = c_obj, c_prop
+            else:
+                c_rec = c_set.Get(0)
+            c_rec.Значение = c_val
+        try:
+            c_set.Write(True)
+        except Exception as e:
+            from .connection import format_com_error
+            raise OneCError(f"Не вдалося записати значення властивості: {format_com_error(e, self.conn.s_prog_id)}") from e
+
+    # ---- property <-> group assignment (register is NOT in the metadata dump: probed at run time) ----
+    def assignment_schema(self) -> dict:
+        """Reads the register's real dimension/resource names. Raises OneCError (with the names found) when the
+        configured ones (Connection.catalog_assignment_register) are not there, so nothing is written blindly."""
+        d_cfg = self.conn.catalog_assignment_register
+        try:
+            c_md = getattr(self.c_v8.Метаданные.РегистрыСведений, d_cfg["name"])
+            l_dims = [str(c_md.Измерения.Получить(i).Имя) for i in range(c_md.Измерения.Количество())]
+            l_res = [str(c_md.Ресурсы.Получить(i).Имя) for i in range(c_md.Ресурсы.Количество())]
+        except Exception as e:
+            raise OneCError(f"Регістр відомостей '{d_cfg['name']}' не знайдено в метаданих бази: {e}") from e
+        if d_cfg["property"] not in l_dims or d_cfg["object"] not in l_dims:
+            raise OneCError(f"Регістр '{d_cfg['name']}' має виміри {l_dims} і ресурси {l_res}, а очікувались '{d_cfg['property']}' і "
+                            f"'{d_cfg['object']}'. Задайте Connection.catalog_assignment_register (ONEC_ASSIGN_REGISTER_*) під цю базу.")
+        return {"name": d_cfg["name"], "dimensions": l_dims, "resources": l_res}
+
+    def assignment_groups(self, s_propUuidIn: str) -> list:
+        d_cfg = self.conn.catalog_assignment_register
+        self.assignment_schema()
+        l_rows = self._q(f"SELECT Р.{d_cfg['object']} AS objRef FROM РегистрСведений.{d_cfg['name']} AS Р WHERE Р.{d_cfg['property']} = &P",
+                         {"P": self.ref("property", s_propUuidIn)})
+        return [r["objRef"] for r in l_rows if r.get("objRef")]
+
+    def set_assignment(self, s_propUuidIn: str, s_groupUuidIn: str, b_onIn: bool) -> None:
+        d_cfg = self.conn.catalog_assignment_register
+        self.assignment_schema()
+        c_set = getattr(self.c_v8.InformationRegisters, d_cfg["name"]).CreateRecordSet()
+        getattr(c_set.Filter, d_cfg["property"]).Set(self.ref("property", s_propUuidIn))
+        getattr(c_set.Filter, d_cfg["object"]).Set(self.ref("nomenclature", s_groupUuidIn))
+        c_set.Read()
+        if b_onIn:
+            if c_set.Count() == 0:
+                c_rec = c_set.Add()
+                setattr(c_rec, d_cfg["property"], self.ref("property", s_propUuidIn))
+                setattr(c_rec, d_cfg["object"], self.ref("nomenclature", s_groupUuidIn))
+        else:
+            c_set.Clear()
+        c_set.Write(True)
+        log_sys(f"Assignment {'added' if b_onIn else 'removed'}: property {s_propUuidIn} / group {s_groupUuidIn}")
