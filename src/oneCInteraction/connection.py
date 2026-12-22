@@ -470,7 +470,8 @@ class Connection:
             c_objIn.Write() if c_modeIn is None else c_objIn.Write(c_modeIn)
             log_sys("Object written in data-exchange load mode (handlers skipped)", 1)
             return True
-        except Exception:
+        except Exception as e:
+            log_sys(f"Load-mode write fallback failed too: {format_com_error(e, self.s_prog_id)}", 1)
             return False
 
     def health_check(self, b_reconnectIn: bool = True) -> dict:
