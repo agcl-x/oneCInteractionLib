@@ -122,6 +122,8 @@ class NomenclatureWriteMixin:
             c_group = self._resolve_group(c_plan, c_n.s_parent_uuid, c_n.s_group_name)
             c_unit = self._resolve_unit(c_plan, c_n.s_unit or "шт.")
             c_kind = c_vat = c_cat = None
+            if not c_n.s_kind:
+                c_kind = self._default_kind(c_plan)     # у УТ 10.3 вид номенклатури обов'язковий для запису
             if c_n.s_kind:
                 c_kind = _try(c_plan, "вид", lambda: self.c_connection.find_ref("ВидыНоменклатуры", s_nameIn=c_n.s_kind, s_whatIn="Вид номенклатури"))
             if c_n.s_vat_rate:
@@ -158,6 +160,20 @@ class NomenclatureWriteMixin:
         if c_created is None:
             raise OneCError(f"Товар '{c_n.s_article}' записано, але не вдалося його прочитати назад.")
         return c_created
+
+    def _default_kind(self, c_planIn):
+        """Kind for a product created without one: 'Товар' by name, else the first non-deleted kind (reported in d_resolved)."""
+        for s_name in ("Товар", "Товары"):
+            try:
+                c_ref = self.c_connection.find_ref("ВидыНоменклатуры", s_nameIn=s_name)
+                c_planIn.d_resolved["kind"] = s_name + " (за замовчуванням)"
+                return c_ref
+            except NotFoundError:
+                pass
+        c_ref = self.c_connection.first_ref("SELECT TOP 1 Ссылка AS Ref FROM Справочник.ВидыНоменклатуры WHERE ПометкаУдаления = ЛОЖЬ ORDER BY Наименование")
+        if c_ref is not None:
+            c_planIn.d_resolved["kind"] = "перший вид у довіднику (за замовчуванням)"
+        return c_ref
 
     def _ensure_storage_unit(self, c_itemObjIn, c_refIn, c_classifierUnitIn) -> None:
         """УТ 10.3 keeps per-product units in ЕдиницыИзмерения (owner = product): create the base one and make it the storage unit."""
