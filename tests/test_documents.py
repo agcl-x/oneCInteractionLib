@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from _fakes import make_conn, FakeRef
@@ -199,3 +200,81 @@ class OrderReturnPostPrintTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SupplierOrderTestCase(unittest.TestCase):
+    def test_read_only_and_dry_run(self):
+        with self.assertRaises(ReadOnlyError):
+            make_conn().documents.create_supplier_order("1", "1", ITEMS)
+        c = conn([{"Qty": 0.0}])
+        r = c.documents.create_supplier_order("1", "1", ITEMS, b_dryRunIn=True, s_commentIn="WE001827")
+        self.assertTrue(r.b_dry_run and r.b_ok)
+        self.assertEqual((r.d_fields["total"], r.d_fields["comment"]), (200.0, "WE001827"))
+        c.c_v8.Documents.ЗаказПоставщику.CreateDocument.assert_not_called()
+
+    def test_real_run_saves_unposted_with_comment_and_warehouse(self):
+        c = conn([{"Qty": 0.0}], read_only=False)
+        r = c.documents.create_supplier_order("1", "1", ITEMS, s_commentIn="WE001827")
+        doc = c.c_v8.Documents.ЗаказПоставщику.CreateDocument.return_value
+        doc.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Write)
+        self.assertFalse(r.b_posted)
+        self.assertEqual(doc.Комментарий, "WE001827")
+        self.assertEqual(doc.Склад, c.c_v8.Catalogs.Склады.FindByCode.return_value)
+        self.assertEqual(doc.Товары.Add.call_count, 1)
+
+    def test_price_is_required_and_no_discount(self):
+        r = conn([{"Qty": 0.0}]).documents.create_supplier_order("1", "1", [{"article": "A", "quantity": 1}], b_dryRunIn=True)
+        self.assertTrue(any("ціну не вказано" in e for e in r.l_errors))
+
+    def test_missing_document_type_in_configuration(self):
+        c = conn([{"Qty": 0.0}], read_only=False)
+        del c.c_v8.Documents.ЗаказПоставщику
+        c.c_v8.Documents = MagicMock(spec=[])
+        with self.assertRaisesRegex(OneCError, "немає документа"):
+            c.documents.create_supplier_order("1", "1", ITEMS)
+
+    def test_comment_is_passed_by_receipt_and_invoice(self):
+        c = conn([{"Qty": 9.0, "Price": 1.0}], read_only=False)
+        c.documents.create_receipt("1", "1", ITEMS, s_commentIn="INV-5")
+        self.assertEqual(c.c_v8.Documents.ПоступлениеТоваровУслуг.CreateDocument.return_value.Комментарий, "INV-5")
+        c.documents.create_invoice("1", "1", ITEMS, s_commentIn="C-1")
+        self.assertEqual(c.c_v8.Documents.СчетНаОплатуПокупателю.CreateDocument.return_value.Комментарий, "C-1")
+
+
+class WarehouseAndOrganisationTestCase(unittest.TestCase):
+    def _empty(self):
+        return mref("пусто", b_empty=True)
+
+    def test_warehouse_found_by_name_ignoring_case(self):
+        rows = [{"WhRef": FakeRef(), "Code": "7", "Name": "Основной склад"}]
+        c = conn(rows, read_only=False)
+        ok = mref("Склад 7")
+        c.c_v8.Catalogs.Склады.FindByCode.side_effect = lambda code: ok if code == "7" else self._empty()
+        c.c_v8.Catalogs.Склады.FindByDescription.return_value = self._empty()
+        r = c.documents._warehouse(SimpleNamespace(l_errors=[]), "основной СКЛАД")
+        self.assertIs(r, ok)
+
+    def test_warehouse_not_found_lists_close_names(self):
+        rows = [{"WhRef": FakeRef(), "Code": "7", "Name": "Основной склад"}, {"WhRef": FakeRef(), "Code": "8", "Name": "Магазин"}]
+        c = conn(rows)
+        c.c_v8.Catalogs.Склады.FindByCode.return_value = self._empty()
+        c.c_v8.Catalogs.Склады.FindByDescription.return_value = self._empty()
+        plan = SimpleNamespace(l_errors=[])
+        self.assertIsNone(c.documents._warehouse(plan, "Осной склад"))
+        self.assertIn("Основной склад", plan.l_errors[0])
+
+    def test_organisation_without_code_uses_the_only_one(self):
+        c = conn([{"OrgRef": FakeRef(), "Code": "1", "Name": "ФОП Іваненко"}])
+        c.s_organisation_code = ""
+        plan = SimpleNamespace(l_errors=[], l_warnings=[])
+        self.assertIsNotNone(c.documents._org(plan))
+        self.assertEqual(plan.l_errors, [])
+        self.assertIn("єдину організацію", plan.l_warnings[0])
+
+    def test_organisation_without_code_and_several_orgs_lists_them(self):
+        c = conn([{"OrgRef": FakeRef(), "Code": "1", "Name": "А"}, {"OrgRef": FakeRef(), "Code": "2", "Name": "Б"}])
+        c.s_organisation_code = ""
+        plan = SimpleNamespace(l_errors=[], l_warnings=[])
+        self.assertIsNone(c.documents._org(plan))
+        self.assertIn("ONEC_ORGANISATION_CODE", plan.l_errors[0])
+        self.assertIn("А (код 1)", plan.l_errors[0])

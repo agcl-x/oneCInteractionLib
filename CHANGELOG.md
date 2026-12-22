@@ -31,6 +31,12 @@ Migration notes for projects that use the library. Everything below that is mark
 `nomenclature.fetch_batch_details/fetch_batch_last_arrivals/fetch_batch_image_metadata/fetch_batch_properties`,
 `orders.find_order_ref/resolve_characteristic/print_document`.
 
+### Documents
+- `documents.create_supplier_order(supplier, warehouse, items, dry_run, post, comment, incoming_number)` — «Заказ поставщику», unposted by default; products are looked up by article/code, never created.
+- `comment` parameter (`s_commentIn`) on `create_receipt`, `create_invoice`, `create_realization` (without an order) and the new order.
+- Warehouses are found by 1C code, exact name, or name ignoring case/spaces/look-alike letters; a miss lists the closest names.
+- Without `Connection.s_organisation_code` the only organisation of the base is used; with several, the error lists them.
+
 ### Other
 - `Connection.tz_kiev` is a `zoneinfo` zone (`Europe/Kyiv`) that still offers `localize()` / `normalize()`.
 - `oneCInteraction.log.log_sys` is a wrapper: it forwards to `logging.getLogger("oneCInteraction.<module>")` (NullHandler attached) and still

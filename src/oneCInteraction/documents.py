@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 
 from ._com import com_date, to_simple, uuid_of
+from ._normalize import closest, norm
 from .errors import NotFoundError, OneCError, ValidationError
 from .log import log_sys
 from . import structures
@@ -19,12 +20,14 @@ _DOC_TYPES = {
     "ЗаказКлиента": "ЗаказПокупателя", "ЗаказПокупателя": "ЗаказПокупателя",
     "РеализацияТоваровУслуг": "РеализацияТоваровУслуг", "ПоступлениеТоваровУслуг": "ПоступлениеТоваровУслуг",
     "СчетНаОплатуПокупателю": "СчетНаОплатуПокупателю", "ВозвратТоваровОтПокупателя": "ВозвратТоваровОтПокупателя",
+    "ЗаказПоставщику": "ЗаказПоставщику",
 }
 _PRINT_FORMS = {
     "ЗаказПокупателя": ["ЗаказПокупателя", "Заказ", "СчетЗаказ", "Счет"],
     "РеализацияТоваровУслуг": ["Накладная", "РасходнаяНакладная", "РеализацияТоваровУслуг"],
     "СчетНаОплатуПокупателю": ["СчетНаОплатуПокупателю", "СчетЗаказ", "Счет", "СчетНаОплату"],
     "ПоступлениеТоваровУслуг": ["ПоступлениеТоваровУслуг"],
+    "ЗаказПоставщику": ["ЗаказПоставщику", "Заказ"],
     "ВозвратТоваровОтПокупателя": ["ВозвратТоваровОтПокупателя"],
 }
 _MAX_TABLE_ROWS = 1000
@@ -141,11 +144,48 @@ class DocumentsManager:
 
     # ---- shared validation ---------------------------------------------
     def _org(self, c_planIn):
+        """Organisation from Connection.s_organisation_code; without a code the only organisation of the base is used
+        (several organisations: an error that lists them, so the caller can configure the code)."""
         s_code = self.c_connection.s_organisation_code
-        if not s_code:
-            c_planIn.l_errors.append("Не задано код організації (Connection.s_organisation_code).")
+        if s_code:
+            return self._try(c_planIn, lambda: self.c_connection.find_ref("Организации", s_codeIn=s_code, s_whatIn="Організацію"))
+        l_orgs = self.c_connection.query_rows(
+            "SELECT TOP 6 Ссылка AS OrgRef, Код AS Code, Наименование AS Name FROM Справочник.Организации WHERE ПометкаУдаления = ЛОЖЬ", None, 6)
+        if len(l_orgs) == 1:
+            c_planIn.l_warnings.append(f"Код організації не задано: використано єдину організацію '{l_orgs[0]['Name']}' (код {l_orgs[0]['Code']}).")
+            return self._try(c_planIn, lambda: self.c_connection.find_ref("Организации", s_codeIn=l_orgs[0]["Code"], s_whatIn="Організацію"))
+        s_list = "; ".join(f"{o['Name']} (код {o['Code']})" for o in l_orgs) or "жодної"
+        c_planIn.l_errors.append("Не задано код організації (Connection.s_organisation_code; для MCP змінна ONEC_ORGANISATION_CODE у .env). "
+                                 f"Організації бази: {s_list}.")
+        return None
+
+    def _warehouse(self, c_planIn, s_valueIn: str):
+        """Warehouse by 1C code, then by exact name, then by name ignoring case/spaces/look-alike letters.
+        Not found: the error lists the closest names, so the caller can retry with the right value."""
+        s_value = str(s_valueIn or "").strip()
+        if not s_value:
+            c_planIn.l_errors.append("Не вказано склад (код або назву).")
             return None
-        return self._try(c_planIn, lambda: self.c_connection.find_ref("Организации", s_codeIn=s_code, s_whatIn="Організацію"))
+        c_cat = self.c_v8.Catalogs.Склады
+        for fn in (lambda: c_cat.FindByCode(s_value), lambda: c_cat.FindByDescription(s_value, True)):
+            try:
+                c_ref = fn()
+            except Exception:
+                continue
+            if c_ref is not None and not c_ref.IsEmpty():
+                return c_ref
+        l_rows = self.c_connection.query_rows(
+            "SELECT Ссылка AS WhRef, Код AS Code, Наименование AS Name FROM Справочник.Склады WHERE ПометкаУдаления = ЛОЖЬ", None, 500)
+        l_hit = [r for r in l_rows if norm(r["Name"]) == norm(s_value) or norm(r["Code"]) == norm(s_value)]
+        if len(l_hit) == 1:
+            return self.c_connection.find_ref("Склады", s_codeIn=l_hit[0]["Code"], s_whatIn="Склад")
+        if len(l_hit) > 1:
+            c_planIn.l_errors.append(f"Склад '{s_value}' неоднозначний: " + "; ".join(f"{r['Name']} (код {r['Code']})" for r in l_hit[:5]) + ". Вкажіть код.")
+            return None
+        l_near = closest(s_value, [r["Name"] for r in l_rows])
+        s_hint = ("Схожі: " + "; ".join(l_near) + ".") if l_near else "Список: get_catalog warehouses."
+        c_planIn.l_errors.append(f"Склад '{s_value}' не знайдено ні за кодом, ні за назвою. {s_hint}")
+        return None
 
     @staticmethod
     def _try(c_planIn, fn):
@@ -237,6 +277,17 @@ class DocumentsManager:
                           "name": str(self.c_v8.String(c_nom)), "article": s_art or s_code, "characteristic": s_char})
         return l_out
 
+    @staticmethod
+    def _set_first(c_docIn, l_attrsIn: tuple, c_valueIn) -> bool:
+        """Sets the first attribute that this document type has (configurations differ); False when none exists."""
+        for s_attr in l_attrsIn:
+            try:
+                setattr(c_docIn, s_attr, c_valueIn)
+                return True
+            except Exception:
+                continue
+        return False
+
     def _vat_percent(self, c_rateIn) -> float:
         m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", str(self.c_v8.String(c_rateIn)))
         return float(m.group(1).replace(",", ".")) if m else 0.0
@@ -283,8 +334,10 @@ class DocumentsManager:
         with self.c_connection.lock:
             self.c_connection.require_connection()
             dt_date = dt_dateIn or datetime.now(self.c_connection.tz_kiev).replace(tzinfo=None)
+            if not hasattr(self.c_v8.Documents, s_docNameIn):
+                raise OneCError(f"У конфігурації 1С немає документа '{s_docNameIn}' (перевірте describe_metadata('Документы')).")
             c_party, c_contract = self._party(c_plan, s_partyCodeIn, b_supplierIn)
-            c_wh = self._try(c_plan, lambda: self.c_connection.find_ref("Склады", s_codeIn=s_warehouseCodeIn, s_whatIn="Склад"))
+            c_wh = self._warehouse(c_plan, s_warehouseCodeIn)
             c_org = self._org(c_plan)
             c_ptype = None
             if c_contract is not None and not b_supplierIn:
@@ -305,11 +358,15 @@ class DocumentsManager:
             c_doc.ВалютаДокумента = self.c_connection.find_ref("Валюты", s_codeIn="980", s_whatIn="Валюту")
             c_doc.КурсВзаиморасчетов, c_doc.КратностьВзаиморасчетов = 1.0, 1
             c_doc.Комментарий = (d_headerIn or {}).get("comment") or "Створено через oneCInteraction"
+            if (d_headerIn or {}).get("comment"):
+                c_plan.d_fields["comment"] = d_headerIn["comment"]
             if b_supplierIn:
-                c_doc.СкладОрдер = c_wh
-                for s_attr, s_key in (("НомерВходящегоДокумента", "incoming_number"),):
-                    if (d_headerIn or {}).get(s_key):
-                        setattr(c_doc, s_attr, d_headerIn[s_key])
+                if s_docNameIn == "ЗаказПоставщику":
+                    self._set_first(c_doc, ("Склад", "СкладГруппа"), c_wh)
+                else:
+                    c_doc.СкладОрдер = c_wh
+                if (d_headerIn or {}).get("incoming_number"):
+                    self._set_first(c_doc, ("НомерВходящегоДокумента",), d_headerIn["incoming_number"])
             else:
                 c_doc.Склад = c_wh
                 if c_ptype is not None and not c_ptype.IsEmpty():
@@ -331,7 +388,8 @@ class DocumentsManager:
         return c_plan
 
     def create_realization(self, s_customerCodeIn: str = "", s_warehouseCodeIn: str = "", l_itemsIn: list = None,
-                           s_orderCodeIn: str = "", b_dryRunIn: bool = False, b_postIn: bool = False, dt_dateIn: datetime = None) -> structures.WriteResult:
+                           s_orderCodeIn: str = "", b_dryRunIn: bool = False, b_postIn: bool = False, dt_dateIn: datetime = None,
+                           s_commentIn: str = "") -> structures.WriteResult:
         """Realization (РеализацияТоваровУслуг). With s_orderCodeIn it is created from that order (customer/warehouse/items come
         from the order); otherwise directly from l_itemsIn = [{article|code, characteristic, quantity, price?, discount?}]."""
         if s_orderCodeIn:
@@ -353,19 +411,30 @@ class DocumentsManager:
                 c_plan.l_warnings.append(d_res["warning"])
             return c_plan
         return self._create_goods_document("РеализацияТоваровУслуг", "Реалізацію", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
-                                           b_dryRunIn, b_postIn, False, dt_dateIn)
+                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None)
 
     def create_invoice(self, s_customerCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
-                       b_postIn: bool = False, dt_dateIn: datetime = None) -> structures.WriteResult:
+                       b_postIn: bool = False, dt_dateIn: datetime = None, s_commentIn: str = "") -> structures.WriteResult:
         """Invoice for payment (СчетНаОплатуПокупателю) without an order. Items as in create_realization."""
         return self._create_goods_document("СчетНаОплатуПокупателю", "Рахунок на оплату", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
-                                           b_dryRunIn, b_postIn, False, dt_dateIn)
+                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None)
 
     def create_receipt(self, s_supplierCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
-                       b_postIn: bool = False, s_incomingNumberIn: str = "", dt_dateIn: datetime = None) -> structures.WriteResult:
-        """Goods receipt from a supplier (ПоступлениеТоваровУслуг). The purchase price is required in every item; no discounts."""
-        d_header = {"incoming_number": s_incomingNumberIn} if s_incomingNumberIn else {}
+                       b_postIn: bool = False, s_incomingNumberIn: str = "", dt_dateIn: datetime = None, s_commentIn: str = "") -> structures.WriteResult:
+        """Goods receipt from a supplier (ПоступлениеТоваровУслуг). The purchase price is required in every item; no discounts.
+        s_commentIn goes to the document comment (e.g. the supplier's invoice number)."""
+        d_header = {k: v for k, v in (("incoming_number", s_incomingNumberIn), ("comment", s_commentIn)) if v}
         return self._create_goods_document("ПоступлениеТоваровУслуг", "Надходження", s_supplierCodeIn, s_warehouseCodeIn, l_itemsIn,
+                                           b_dryRunIn, b_postIn, True, dt_dateIn, d_header)
+
+    def create_supplier_order(self, s_supplierCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
+                              b_postIn: bool = False, s_commentIn: str = "", s_incomingNumberIn: str = "",
+                              dt_dateIn: datetime = None) -> structures.WriteResult:
+        """Order to a supplier (ЗаказПоставщику), unposted by default. Items [{article|code, characteristic?, quantity, price}]:
+        the purchase price is required, no discounts. s_commentIn goes to the document comment (e.g. the supplier's invoice
+        number); s_warehouseCodeIn is a warehouse code or name. Existing products are looked up by article/code, never created."""
+        d_header = {k: v for k, v in (("incoming_number", s_incomingNumberIn), ("comment", s_commentIn)) if v}
+        return self._create_goods_document("ЗаказПоставщику", "Замовлення постачальнику", s_supplierCodeIn, s_warehouseCodeIn, l_itemsIn,
                                            b_dryRunIn, b_postIn, True, dt_dateIn, d_header)
 
     # ---- return ----------------------------------------------------------
