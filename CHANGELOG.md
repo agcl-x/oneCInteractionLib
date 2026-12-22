@@ -37,6 +37,10 @@ Migration notes for projects that use the library. Everything below that is mark
 - Warehouses are found by 1C code, exact name, or name ignoring case/spaces/look-alike letters; a miss lists the closest names.
 - Without `Connection.s_organisation_code` the only organisation of the base is used; with several, the error lists them.
 
+### Writing
+- `Connection.b_write_load_fallback` (default False): when a catalog/document write fails over COM (e.g. before-write subscription "передачі з клієнта на сервер мутабельного значення"), retry once with `ОбменДанными.Загрузка = True`, i.e. without the configuration's write handlers. Opt-in.
+- `nomenclature.create`: the unit is found with or without the trailing dot («шт» / «шт.»).
+
 ### Other
 - `Connection.tz_kiev` is a `zoneinfo` zone (`Europe/Kyiv`) that still offers `localize()` / `normalize()`.
 - `oneCInteraction.log.log_sys` is a wrapper: it forwards to `logging.getLogger("oneCInteraction.<module>")` (NullHandler attached) and still

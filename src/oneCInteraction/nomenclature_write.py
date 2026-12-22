@@ -80,7 +80,17 @@ class NomenclatureWriteMixin:
 
     def _resolve_unit(self, c_planIn, s_unitIn: str):
         """Unit is looked up in КлассификаторЕдиницИзмерения by name; a missing unit is an error (never created silently)."""
-        c_ref = _try(c_planIn, "одиницю", lambda: self.c_connection.find_ref("КлассификаторЕдиницИзмерения", s_nameIn=s_unitIn, s_whatIn="Одиницю виміру"))
+        def _find():
+            l_names = [s_unitIn]
+            s_alt = s_unitIn.rstrip(".") if s_unitIn.endswith(".") else s_unitIn + "."   # «шт» <-> «шт.»
+            l_names.append(s_alt)
+            for s_name in l_names:
+                try:
+                    return self.c_connection.find_ref("КлассификаторЕдиницИзмерения", s_nameIn=s_name, s_whatIn="Одиницю виміру")
+                except NotFoundError:
+                    continue
+            raise NotFoundError(f"Одиницю виміру '{s_unitIn}' не знайдено (пробувалось також '{s_alt}'). Список: get_catalog units.")
+        c_ref = _try(c_planIn, "одиницю", _find)
         if c_ref is not None:
             c_planIn.d_resolved["unit"] = s_unitIn
         return c_ref

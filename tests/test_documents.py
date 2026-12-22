@@ -278,3 +278,34 @@ class WarehouseAndOrganisationTestCase(unittest.TestCase):
         self.assertIsNone(c.documents._org(plan))
         self.assertIn("ONEC_ORGANISATION_CODE", plan.l_errors[0])
         self.assertIn("А (код 1)", plan.l_errors[0])
+
+
+class WriteLoadFallbackTestCase(unittest.TestCase):
+    def _conn(self, b_fallback):
+        from oneCInteraction.connection import Connection
+        c = Connection.__new__(Connection)
+        c.s_prog_id = "x"
+        c.b_write_load_fallback = b_fallback
+        return c
+
+    class _Obj:
+        def __init__(self):
+            self.ОбменДанными = SimpleNamespace(Загрузка=False)
+            self.calls = 0
+
+        def Write(self):
+            self.calls += 1
+            if not self.ОбменДанными.Загрузка:
+                raise RuntimeError("передачі з клієнта на сервер мутабельного значення")
+
+    def test_fails_without_fallback(self):
+        from oneCInteraction.errors import OneCError
+        o = self._Obj()
+        with self.assertRaises(OneCError):
+            self._conn(False).com_write(o, "товар")
+        self.assertEqual(o.calls, 1)
+
+    def test_retries_in_load_mode_when_enabled(self):
+        o = self._Obj()
+        self._conn(True).com_write(o, "товар")
+        self.assertEqual(o.calls, 2)

@@ -170,6 +170,7 @@ class Connection:
         # Save codes to self for order creation
         self.s_warehouse_code = ""
         self.s_organisation_code = ""
+        self.b_write_load_fallback = False  # see _write_in_load_mode
         self.sl_price_types = ["Розничная", "Оптовая", "Закупочная"]
 
         # Managers (Composition)
@@ -454,7 +455,23 @@ class Connection:
         try:
             c_objIn.Write() if c_modeIn is None else c_objIn.Write(c_modeIn)
         except Exception as e:
+            if self.b_write_load_fallback and self._write_in_load_mode(c_objIn, c_modeIn):
+                return
             raise OneCError(f"Не вдалося записати {s_whatIn}: {format_com_error(e, self.s_prog_id)}") from e
+
+    def _write_in_load_mode(self, c_objIn, c_modeIn=None) -> bool:
+        """Retry for objects whose before-write subscriptions fail over COM (e.g. 'передачі з клієнта на сервер мутабельного значення'):
+        writes with ОбменДанными.Загрузка = True, i.e. WITHOUT the configuration's before/on-write handlers. Enabled only by
+        Connection.b_write_load_fallback (MCP: ONEC_WRITE_LOAD_FALLBACK=1). Returns True when the write succeeded."""
+        try:
+            c_objIn.ОбменДанными.Загрузка = True
+            if getattr(c_objIn, "IsNew", None) and c_objIn.IsNew() and hasattr(c_objIn, "SetNewCode") and not getattr(c_objIn, "Код", ""):
+                c_objIn.SetNewCode()
+            c_objIn.Write() if c_modeIn is None else c_objIn.Write(c_modeIn)
+            log_sys("Object written in data-exchange load mode (handlers skipped)", 1)
+            return True
+        except Exception:
+            return False
 
     def health_check(self, b_reconnectIn: bool = True) -> dict:
         """Runs 'SELECT 1'; on failure tries to reconnect once. Returns {'ok', 'reconnected', 'error'}."""
