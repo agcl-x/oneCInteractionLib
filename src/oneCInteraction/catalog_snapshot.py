@@ -83,7 +83,7 @@ def iter_snapshot(c_connIn, l_tablesIn=None, n_pageIn: int = 1000):
                                                     for r in l_cards]
         l_vars = []
         if any(t in l_tables for t in ("varieties", "object_properties", "stock", "prices", "barcodes")):
-            l_vars = _q(c_connIn, "SELECT Ссылка AS uuidRef, Код AS Code, Наименование AS Name, Владелец AS ownerRef, ПометкаУдаления AS Deleted "
+            l_vars = _q(c_connIn, "SELECT Ссылка AS uuidRef, \"\" AS Code, Наименование AS Name, Владелец AS ownerRef, ПометкаУдаления AS Deleted "
                                   "FROM Справочник.ХарактеристикиНоменклатуры WHERE Владелец В (&O)", {"O": c_refs}, n_pageIn)
         if "varieties" in l_tables:
             yield "varieties", HEADERS["varieties"], [[r["uuidRef"], str(r["Code"]).strip(), r["Name"], d_code.get(r["ownerRef"], ""), r["ownerRef"], r["Deleted"]] for r in l_vars]
