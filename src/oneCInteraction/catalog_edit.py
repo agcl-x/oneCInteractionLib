@@ -9,8 +9,10 @@ Rules of every tool (see `CatalogEditManager`):
   * every write goes to the journal (operation number, time, object, old and new value) and can be undone by number;
   * nothing is deleted, only marked for deletion (and the mark can be removed).
 Talking to 1C is the gateway's job (catalog_com.ComGateway); this module holds the rules and can be tested with a fake gateway."""
+import re
 import time
 
+from . import image_fetch
 from ._normalize import norm
 from .catalog_journal import Journal
 from .catalog_merge import CatalogMergeMixin
@@ -249,7 +251,11 @@ class CatalogEditManager(CatalogMergeMixin):
                         c_ctxIn.props = None
                     else:
                         c_ctxIn.values.pop(c_made.get("owner_uuid"), None)
-                d_e = self.journal.add(n_opIn, n_rowIn, {"tool": s_toolIn, **ch})
+                if ch["kind"] == "image":
+                    ch["new"] = {**ch["new"], "uuid": c_made["uuid"]}
+                    d_rowIn["image_uuid"] = c_made["uuid"]
+                    ch.pop("_data", None)            # the bytes must never reach the journal
+                d_e = self.journal.add(n_opIn, n_rowIn, {"tool": s_toolIn, **{k: v for k, v in ch.items() if not k.startswith("_")}})
                 l_done.append((ch, d_e))
         except Exception as e:  # noqa: BLE001  roll the row back so a row is all-or-nothing
             l_back = []
@@ -285,6 +291,17 @@ class CatalogEditManager(CatalogMergeMixin):
             self.gw.set_object_value(d_chIn["type"], d_chIn["uuid"], d_chIn["prop_uuid"], d_chIn["new"])
         elif k == "assign":
             self.gw.set_assignment(d_chIn["prop_uuid"], d_chIn["uuid"], d_chIn["new"])
+        elif k == "image":
+            d_img = self.gw.create_image(d_chIn["uuid"], d_chIn["new"]["file_name"], d_chIn["_data"])
+            try:
+                self.gw.set_main_image(d_chIn["uuid"], d_img["uuid"])
+            except Exception:
+                try:
+                    self.gw.set_attr("image", d_img["uuid"], "deletion_mark", True)     # no orphan file when the card could not be updated
+                except Exception as e2:  # noqa: BLE001
+                    log_sys(f"Orphan image {d_img['uuid']} could not be marked for deletion: {e2}", 1)
+                raise
+            return d_img
         elif k == "create":
             d_new = d_chIn["new"]
             if d_chIn["type"] == "group":
@@ -298,7 +315,10 @@ class CatalogEditManager(CatalogMergeMixin):
 
     def _revert(self, d_chIn: dict) -> None:
         k = d_chIn["kind"]
-        if k in ("doc", "regmove", "check"):
+        if k == "image":
+            self.gw.set_main_image(d_chIn["uuid"], d_chIn.get("old") or "")
+            self.gw.set_attr("image", d_chIn["new"]["uuid"], "deletion_mark", True)
+        elif k in ("doc", "regmove", "check"):
             self._revert_merge(d_chIn)
         elif k == "create":
             self.gw.set_attr(self._CREATE_KIND[d_chIn["type"]], d_chIn["new"]["uuid"], "deletion_mark", True)
@@ -901,10 +921,84 @@ class CatalogEditManager(CatalogMergeMixin):
             l_p = gw.object_props(d_eIn["type"], [d_eIn["uuid"]]).get(d_eIn["uuid"], [])
             c_cur = next((p["value"] for p in l_p if p["prop_uuid"] == d_eIn["prop_uuid"]), None)
             return "" if _vkey(c_cur) == _vkey(d_eIn["new"]) else f"Після операції значення змінили: зараз {_vview(c_cur)!r}."
+        if k == "image":
+            d_cur = gw.main_image(d_eIn["uuid"])
+            if d_cur is None or d_cur["uuid"] != d_eIn["new"]["uuid"]:
+                return "Після операції головне зображення картки змінили."
+            return "Зображення вже позначене на видалення." if d_cur["deleted"] else ""
         if k == "assign":
             b_cur = d_eIn["uuid"] in set(gw.assignment_groups(d_eIn["prop_uuid"]))
             return "" if b_cur == d_eIn["new"] else "Після операції привʼязку змінили."
         return f"Невідомий вид запису '{k}'."
+
+    # ======================================================================
+    # product images
+    # ======================================================================
+    @staticmethod
+    def _image_file_name(d_itemIn: dict, c_imgIn, s_codeIn: str) -> str:
+        """File name for the storage item: item 'name' (or the name from the URL, or the card code) with the extension of the real type."""
+        s_raw = _s(d_itemIn.get("name")) or c_imgIn.file_name or s_codeIn
+        s_base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", s_raw).strip(" .") or s_codeIn
+        s_stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", s_base) or s_codeIn
+        return s_stem + c_imgIn.extension
+
+    def attach_product_image(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
+        """items: [{code, url, name?, replace?, expected_main_image?}]: downloads the picture from `url` (on the server, only from
+        Connection.catalog_image_hosts, size and type limited) and stores it in the card's additional-information storage as its
+        main image (Номенклатура.ОсновноеИзображення). A card that already has a main image is 'skipped' unless replace=true (the
+        old picture stays in the storage, only the main reference changes; undo restores it). expected_main_image = UUID of the
+        current main image ('' = none). The dry run downloads too, so it reports size, type and hash of what would be stored."""
+        d_errors, l_last, d_virtual = {}, [None, None], {}      # only the last picture is kept in memory (a batch can hold 200 files)
+
+        def prepare(c_ctx, l_it):
+            l_codes = sorted({_s(d.get("code")) for d in l_it if _s(d.get("code"))})
+            for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
+                c_ctx.cards[s_c] = [n for n in l_n if not n.get("is_group")] or l_n
+
+        def current_main(s_uuidIn: str):
+            if s_uuidIn in d_virtual:
+                return d_virtual[s_uuidIn]
+            d_m = self.gw.main_image(s_uuidIn)
+            return d_m if d_m and not d_m["deleted"] else None
+
+        def plan(c_ctx, d):
+            d_c = c_ctx.card(_s(d.get("code")))
+            if d_c.get("is_group"):
+                raise ValidationError(f"'{d_c['code']}' — це група, а не картка.")
+            d_row = {"_tool": "attach_product_image", "code": d_c["code"], "uuid": d_c["uuid"], "product": d_c["name"], "url": _s(d.get("url"))}
+            if c_ctx.in_forbidden(d_c):
+                return _Plan.refuse("forbidden", "forbidden_group", "Картка лежить у забороненій групі.", **d_row)
+            if d_c["deleted"]:
+                raise ValidationError("Картка позначена на видалення.")
+            d_main = current_main(d_c["uuid"])
+            d_row["main_old"] = {"uuid": d_main["uuid"], "name": d_main["name"]} if d_main else None
+            c_c = self._check_expected(d, "expected_main_image", d_main["uuid"] if d_main else "")
+            if c_c:
+                c_c.row = {**c_c.row, **d_row}
+                return c_c
+            if d_main and d.get("replace") is not True:
+                return _Plan("skipped", "У картки вже є головне зображення (щоб замінити, передайте replace=true).", "has_main_image", d_row)
+            s_url = _s(d.get("url"))
+            if s_url in d_errors:
+                raise d_errors[s_url]
+            if l_last[0] != s_url:
+                try:
+                    l_last[:] = [s_url, image_fetch.fetch_image(s_url, self.conn.catalog_image_hosts, self.conn.catalog_image_max_bytes,
+                                                                self.conn.catalog_image_timeout, self.conn.catalog_image_allow_http)]
+                except ValidationError as e:
+                    d_errors[s_url] = e
+                    raise
+            c_img = l_last[1]
+            s_file = self._image_file_name(d, c_img, d_c["code"])
+            d_row.update(file_name=s_file, content_type=c_img.content_type, size=len(c_img.data), sha256=c_img.sha256)
+            if b_dryRunIn:
+                d_virtual[d_c["uuid"]] = {"uuid": "virtual:" + d_c["uuid"], "name": s_file, "deleted": False}
+            return _Plan("ok", d_rowIn=d_row, l_changesIn=[{
+                "kind": "image", "type": "nomenclature", "uuid": d_c["uuid"], "field": "main_image", "code": d_c["code"], "name": d_c["name"],
+                "old": d_main["uuid"] if d_main else "",
+                "new": {"file_name": s_file, "size": len(c_img.data), "sha256": c_img.sha256, "content_type": c_img.content_type, "source_url": c_img.url},
+                "_data": c_img.data}])
+        return self._run("attach_product_image", l_itemsIn, b_dryRunIn, plan, prepare)
 
     # ======================================================================
     # journal view

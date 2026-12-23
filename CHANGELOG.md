@@ -22,6 +22,11 @@ New `Connection` attributes: `catalog_forbidden_codes`, `catalog_journal_path` (
 `catalog_property_assignments`, `catalog_assignment_register`; new `Connection.describe_target()` (database without credentials).
 Nothing existing changes. `assign_property_to_groups` is unverified against a real base: the register `НазначенияСвойствОбъектов` is not in the metadata dump.
 
+### Added: `catalog.attach_product_image`
+Attaches a picture by URL as the card's main image (batch, dry run, forbidden groups, journal and undo like the other catalog tools). The URL is fetched
+safely (`oneCInteraction.image_fetch`): allow-list of sites (`Connection.catalog_image_hosts`, empty = off), https, public addresses only, size and type limits.
+New `Connection` attributes: `catalog_image_hosts`, `catalog_image_max_bytes`, `catalog_image_timeout`, `catalog_image_allow_http`.
+
 ## 2.0.0 (not released yet)
 
 Migration notes for projects that use the library. Everything below that is marked *alias* keeps working unchanged.

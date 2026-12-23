@@ -19,6 +19,7 @@ _KINDS = {
     "property": ("ПланВидовХарактеристик.СвойстваОбъектов", "ChartsOfCharacteristicTypes", "СвойстваОбъектов",
                  'НазначениеСвойства AS assignmentRef, ISNULL(НазначениеСвойства.Наименование, "") AS AssignmentName'),
 }
+_KINDS["image"] = ("Справочник.ХранилищеДополнительнойИнформации", "Catalogs", "ХранилищеДополнительнойИнформации", "")
 _REG_VALUES = "РегистрСведений.ЗначенияСвойствОбъектов"
 
 
@@ -245,6 +246,48 @@ class ComGateway(MergeGatewayMixin):
         except Exception as e:
             from .connection import format_com_error
             raise OneCError(f"Не вдалося записати значення властивості: {format_com_error(e, self.conn.s_prog_id)}") from e
+
+    # ---- product images (Справочник.ХранилищеДополнительнойИнформации, main one = Номенклатура.ОсновноеИзображение) ----
+    def image_info(self, s_imageUuidIn: str):
+        """{'uuid','name','file_name','owner_uuid','deleted'} of a storage item, None when it does not exist."""
+        l_rows = self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, ИмяФайла AS FileName, Объект AS ownerRef, ПометкаУдаления AS Deleted "
+                         "FROM Справочник.ХранилищеДополнительнойИнформации WHERE Ссылка = &R", {"R": self.ref("image", s_imageUuidIn)}, 1)
+        return None if not l_rows else {"uuid": l_rows[0]["uuidRef"], "name": str(l_rows[0].get("Name", "") or ""), "file_name": str(l_rows[0].get("FileName", "") or ""),
+                                        "owner_uuid": l_rows[0].get("ownerRef", "") or "", "deleted": bool(l_rows[0].get("Deleted"))}
+
+    def main_image(self, s_cardUuidIn: str):
+        """The card's main image as image_info, or None when there is none."""
+        l_rows = self._q("SELECT ОсновноеИзображение AS imgRef FROM Справочник.Номенклатура WHERE Ссылка = &R", {"R": self.ref("nomenclature", s_cardUuidIn)}, 1)
+        s_img = l_rows[0].get("imgRef", "") if l_rows else ""
+        return self.image_info(s_img) if s_img else None
+
+    def create_image(self, s_cardUuidIn: str, s_fileNameIn: str, b_dataIn: bytes) -> dict:
+        """Stores the bytes as a new storage item owned by the card (not yet the main image)."""
+        import os
+        import tempfile
+        c_img = self.c_v8.Catalogs.ХранилищеДополнительнойИнформации.CreateItem()
+        c_img.Объект = self.ref("nomenclature", s_cardUuidIn)
+        c_img.Наименование = s_fileNameIn
+        c_img.ИмяФайла = s_fileNameIn
+        n_fd, s_tmp = tempfile.mkstemp(suffix=os.path.splitext(s_fileNameIn)[1])
+        try:
+            with os.fdopen(n_fd, "wb") as f:
+                f.write(b_dataIn)
+            c_img.Хранилище = self.c_v8.NewObject("ValueStorage", self.c_v8.NewObject("BinaryData", s_tmp))
+            self.conn.com_write(c_img, f"зображення '{s_fileNameIn}'")
+        finally:
+            try:
+                os.remove(s_tmp)
+            except OSError:
+                pass
+        return {"uuid": uuid_of(self.c_v8, c_img.Ссылка), "name": s_fileNameIn, "file_name": s_fileNameIn, "owner_uuid": s_cardUuidIn, "deleted": False}
+
+    def set_main_image(self, s_cardUuidIn: str, s_imageUuidIn: str) -> None:
+        """Makes the storage item the card's main image ('' = clears it)."""
+        c_obj = self.ref("nomenclature", s_cardUuidIn).GetObject()
+        c_obj.ОсновноеИзображение = (self.ref("image", s_imageUuidIn) if s_imageUuidIn
+                                     else self.c_v8.Catalogs.ХранилищеДополнительнойИнформации.EmptyRef())
+        self.conn.com_write(c_obj, "товар (головне зображення)")
 
     # ---- property <-> group assignment (register is NOT in the metadata dump: probed at run time) ----
     def assignment_schema(self) -> dict:
