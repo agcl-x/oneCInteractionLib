@@ -616,3 +616,25 @@ def test_refresh_variety_names_skips_with_reasons():
 def test_refresh_variety_names_expected_name_conflict():
     conn, gw = make_catalog()
     assert _refresh(conn, ["var-1"], expected_name="інша")["results"][0]["status"] == "conflict"
+
+
+# ---------- moving cards into the protected group on request ----------
+def test_move_into_protected_group_needs_the_explicit_flag_and_is_undoable():
+    conn, gw = make_catalog()
+    base = {"code": "00000010001", "group_code": "00000004525"}
+    r = conn.catalog.move_products([base, {**base, "allow_protected_target": False}, {"code": "00000010001", "group_code": "00000004661", "allow_protected_target": True}])
+    assert statuses(r) == ["forbidden"] * 3 and "allow_protected_target" in r["results"][0]["reason"]
+    assert gw.writes == []
+    r = conn.catalog.move_products([{**base, "allow_protected_target": True}, {"code": "00000010002", "group_code": "00000004530", "allow_protected_target": True}])
+    assert statuses(r) == ["would_change"] * 2 and r["results"][0]["protected_target"] is True and gw.writes == []
+    r = conn.catalog.move_products([{**base, "allow_protected_target": True}], b_dryRunIn=False)
+    assert statuses(r) == ["changed"] and gw.nodes["nomenclature"]["p1"]["parent_uuid"] == "g-forb"
+    conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert gw.nodes["nomenclature"]["p1"]["parent_uuid"] == "g-sneak"
+
+
+def test_cards_already_in_protected_groups_are_never_moved_even_with_the_flag():
+    conn, gw = make_catalog()
+    r = conn.catalog.move_products([{"code": "00000019999", "group_code": "00000004525", "allow_protected_target": True},
+                                    {"code": "00000019999", "group_code": "00000000003", "allow_protected_target": True}])
+    assert statuses(r) == ["forbidden", "forbidden"]

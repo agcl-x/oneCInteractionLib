@@ -427,7 +427,9 @@ class CatalogEditManager(CatalogMergeMixin):
     # cards
     # ======================================================================
     def move_products(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
-        """items: [{code, group_code, expected_group_code?}]: changes only the parent group of a card."""
+        """items: [{code, group_code, expected_group_code?, allow_protected_target?}]: changes only the parent group of a card. A card that already lies in a
+        forbidden group is never moved. A target inside a forbidden group is refused unless `allow_protected_target` is true AND the target is one of
+        `Connection.catalog_protected_targets` (default: 00000004525 and its subgroups); the other forbidden group stays closed."""
         def prepare(c_ctx, l_it):
             l_codes = sorted({_s(d.get("code")) for d in l_it if _s(d.get("code"))})
             for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
@@ -449,10 +451,18 @@ class CatalogEditManager(CatalogMergeMixin):
                 return c_c
             d_new = c_ctx.group(_s(d.get("group_code")))
             d_row["group_new"] = _view(d_new)
-            c_f = self._group_forbidden(c_ctx, d_new, "Група призначення")
-            if c_f:
-                c_f.row = d_row
-                return c_f
+            b_allow = d.get("allow_protected_target") is True
+            d_roots = [g["uuid"] for g in c_ctx.groups.values() if g["code"] in self.conn.catalog_protected_targets]
+            b_protected_ok = b_allow and any(c_ctx.is_under(d_new["uuid"], u) for u in d_roots)
+            if b_protected_ok:
+                d_row["protected_target"] = True
+            else:
+                c_f = self._group_forbidden(c_ctx, d_new, "Група призначення")
+                if c_f:
+                    if d_new["uuid"] in c_ctx.forbidden and not b_allow and any(c_ctx.is_under(d_new["uuid"], u) for u in d_roots):
+                        c_f.reason += " Щоб перенести картку в цю групу, передайте allow_protected_target=true."
+                    c_f.row = d_row
+                    return c_f
             if d_new["deleted"]:
                 raise ValidationError("Група призначення позначена на видалення.")
             if d_new["uuid"] == d_c["parent_uuid"]:
