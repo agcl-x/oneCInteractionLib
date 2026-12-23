@@ -83,7 +83,7 @@ class ComGateway(MergeGatewayMixin):
         return self._refs[s_key]
 
     def _cols(self, s_kindIn: str) -> str:
-        s_code = '"" AS Code' if s_kindIn == "variety" else "Код AS Code"      # ХарактеристикиНоменклатуры has no code: varieties go by UUID
+        s_code = 'NULL AS Code' if s_kindIn == "variety" else "Код AS Code"      # ХарактеристикиНоменклатуры has no code: varieties go by UUID
         return f"Ссылка AS uuidRef, {s_code}, Наименование AS Name, ПометкаУдаления AS Deleted, {_KINDS[s_kindIn][3]}"
 
     # ---- reading nodes -------------------------------------------------
@@ -130,7 +130,7 @@ class ComGateway(MergeGatewayMixin):
     def varieties_with_props(self, s_ownerUuidIn: str) -> list:
         """Living varieties of a product with their property values: [{node..., 'props': [{prop_uuid, prop_name, value}]}]."""
         l_rows = self._q(
-            "SELECT Х.Ссылка AS uuidRef, "" AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
+            "SELECT Х.Ссылка AS uuidRef, NULL AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
             "ИСТИНА AS OwnerIsProduct, З.Свойство AS propRef, З.Свойство.Наименование AS PropName, З.Значение AS Val, "
             "PRESENTATION(З.Значение) AS ValText, "
             "ВЫБОР КОГДА З.Значение ССЫЛКА Справочник.ЗначенияСвойствОбъектов ТОГДА З.Значение ИНАЧЕ NULL КОНЕЦ AS valRef, "
@@ -147,7 +147,7 @@ class ComGateway(MergeGatewayMixin):
     def varieties_using_value(self, s_valueUuidIn: str) -> list:
         """Varieties (also deleted ones; the caller filters) that carry the value: nodes with owner_uuid / owner_is_product."""
         l_rows = self._q(
-            "SELECT Х.Ссылка AS uuidRef, \"\" AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
+            "SELECT Х.Ссылка AS uuidRef, NULL AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
             "ВЫБОР КОГДА Х.Владелец ССЫЛКА Справочник.Номенклатура ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ AS OwnerIsProduct "
             f"FROM {_REG_VALUES} AS З INNER JOIN Справочник.ХарактеристикиНоменклатуры AS Х ON З.Объект = Х.Ссылка WHERE З.Значение = &V",
             {"V": self.ref("value", s_valueUuidIn)}, 10001)

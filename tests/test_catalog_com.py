@@ -104,7 +104,7 @@ def test_set_object_value_filters_by_object_only_and_rewrites_the_set(monkeypatc
 
 def test_variety_queries_do_not_use_a_code_field():
     conn, gw, v8 = gateway()
-    assert "Код" not in gw._cols("variety").replace("Код AS", "X") and '"" AS Code' in gw._cols("variety")
+    assert "Код" not in gw._cols("variety").replace("Код AS", "X") and 'NULL AS Code' in gw._cols("variety")
     assert "Код AS Code" in gw._cols("nomenclature")
     from oneCInteraction.catalog_com import to_node
     assert to_node("variety", {"uuidRef": "u1", "Code": ""})["code"] == "u1"
@@ -120,3 +120,16 @@ def test_assignment_schema_reports_real_fields_when_names_differ():
         gw.assignment_schema()
     conn.catalog_assignment_register = {"name": "НазначенияСвойствОбъектов", "property": "Набор", "object": "Группа"}
     assert gw.assignment_schema()["dimensions"] == ["Набор", "Группа"]
+
+
+def test_no_query_has_an_empty_column_before_as():
+    """A '"" AS Code' inside a Python string silently turned into ' AS Code' once: check the sources and the texts really sent."""
+    import pathlib
+    import re
+    for f in pathlib.Path(__file__).parent.parent.joinpath("src", "oneCInteraction").glob("catalog_*.py"):
+        assert not re.search(r",\s*AS\s", f.read_text(encoding="utf-8")), f.name
+    conn, gw, v8 = gateway()
+    gw.varieties_with_props("u-n")
+    gw.varieties_using_value("u-v")
+    gw.variety_names(["u-n"])
+    assert v8.l_queries and all(not re.search(r"(^|,)\s*AS\s", q[0] if isinstance(q, tuple) else str(q)) for q in v8.l_queries)
