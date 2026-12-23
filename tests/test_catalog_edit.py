@@ -723,3 +723,38 @@ def test_set_main_product_image_second_row_for_same_card_sees_the_first_in_dry_r
     _more_images(gw)
     r = conn.catalog.set_main_product_image([{"code": "00000010003", "image_uuid": "img-2"}, {"code": "00000010003", "image_uuid": "img-2"}])
     assert statuses(r) == ["would_change", "skipped"]
+
+
+# ---------- fix_product_images (files written without ВидДанных) ----------
+def _broken(gw, uuid="img-bad", card="p1", name="1.jpg", kind=""):
+    gw.nodes["image"][uuid] = {"uuid": uuid, "name": name, "file_name": name, "owner_uuid": card, "deleted": False, "kind": kind}
+    gw.main[card] = uuid
+
+
+def test_new_images_are_created_with_kind_image(img_conn):
+    conn, gw, _ = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/a.png"}], b_dryRunIn=False)
+    assert gw.nodes["image"][r["results"][0]["image_uuid"]]["kind"] == "Изображение"
+
+
+def test_fix_product_images_sets_kind_only_where_empty_and_undo_restores(img_conn):
+    conn, gw, _ = img_conn
+    _broken(gw)
+    gw.nodes["image"]["img-w"] = {"uuid": "img-w", "name": "x.webp", "file_name": "x.webp", "owner_uuid": "p1", "deleted": False, "kind": ""}
+    rows = [{"code": "00000010001"}, {"code": "00000010003"}, {"code": "00000019999"}]
+    r = conn.catalog.fix_product_images(rows)
+    assert statuses(r) == ["would_change", "skipped", "forbidden"] and r["results"][0]["files"] == ["1.jpg"] and r["results"][0]["skipped_files"] == ["x.webp"] and gw.writes == []
+    assert r["results"][1]["reason_code"] == "nothing_to_fix"
+    assert statuses(conn.catalog.fix_product_images(rows, b_dryRunIn=False)) == ["changed", "skipped", "forbidden"]
+    assert gw.nodes["image"]["img-bad"]["kind"] == "Изображение" and gw.nodes["image"]["img-w"]["kind"] == ""
+    assert statuses(conn.catalog.fix_product_images(rows, b_dryRunIn=False))[0] == "skipped"            # idempotent
+    assert statuses(conn.catalog.undo_operation(1, b_dryRunIn=False)) == ["changed"] and gw.nodes["image"]["img-bad"]["kind"] == ""
+
+
+def test_set_main_refuses_image_without_kind_and_list_shows_it(img_conn):
+    conn, gw, _ = img_conn
+    gw.nodes["image"]["img-bad"] = {"uuid": "img-bad", "name": "2.png", "file_name": "2.png", "owner_uuid": "p3", "deleted": False, "kind": ""}
+    r = conn.catalog.set_main_product_image([{"code": "00000010003", "image_uuid": "img-bad"}])
+    assert statuses(r) == ["error"] and r["results"][0]["reason_code"] == "image_kind_empty"
+    img = {i["uuid"]: i for i in conn.catalog.list_product_images(["00000010003"])["cards"][0]["images"]}
+    assert img["img-bad"]["opens_in_1c"] is False and img["img-old"]["opens_in_1c"] is True
