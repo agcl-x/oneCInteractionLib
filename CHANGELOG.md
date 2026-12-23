@@ -2,6 +2,11 @@
 
 ## 2.1.0 (not released yet)
 
+### Added: `refresh_variety_names`
+Brings a variety's name in line with its current values without touching the values (`items: [{variety_uuid, expected_name?}]`). Only a stale part of the name
+(split by `, `) is replaced, and only when exactly one part is unknown and exactly one value is missing. Skipped with a reason: `unchanged`, `manual_name`
+(hand-written text, several mismatches), `duplicate_name`, `forbidden_group`, `no_values`. Journal and undo like the other tools.
+
 ### Changed: variety names follow property values
 `rename_property_value` now also renames the varieties that carry the value: only the value's own text is replaced inside the name (whole token, e.g.
 `Чорний, 140см` -> `Чорний, 140 см`). Not renamed, but listed in the row (`varieties.skipped`): varieties of forbidden groups, deleted or shared ones, hand-written
