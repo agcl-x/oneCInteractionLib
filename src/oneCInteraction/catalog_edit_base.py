@@ -56,6 +56,22 @@ def variety_name(l_pairsIn: list, s_oldNameIn: str = "", l_oldPairsIn: list = No
     return ", ".join(f"{n}: {v}" for _, n, v in sorted(l_pairsIn, key=lambda t: norm(t[1])))
 
 
+def rename_in_name(s_nameIn: str, s_oldIn: str, s_newIn: str):
+    """(new name, '') with only the old value's text replaced (a whole token: not inside a longer word/number), or (None, reason):
+    reason 'absent' when the old text is not in the name (a hand-written name), 'ambiguous' when it occurs more than once."""
+    import re
+    if not s_oldIn:
+        return None, "absent"
+    for n_flags in (0, re.IGNORECASE):
+        c_pat = re.compile(r"(?<!\w)" + re.escape(s_oldIn) + r"(?!\w)", n_flags)
+        n = len(c_pat.findall(s_nameIn))
+        if n == 1:
+            return c_pat.sub(lambda m: s_newIn, s_nameIn, count=1), ""
+        if n > 1:
+            return None, "ambiguous"
+    return None, "absent"
+
+
 class _Plan:
     def __init__(self, s_statusIn="ok", s_reasonIn="", s_codeIn="", d_rowIn=None, l_changesIn=None):
         self.status, self.reason, self.code = s_statusIn, s_reasonIn, s_codeIn

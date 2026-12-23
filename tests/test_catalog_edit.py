@@ -532,3 +532,53 @@ def test_attach_image_real_fetch_refuses_when_no_hosts_configured():
     conn, gw = make_catalog()                       # catalog_image_hosts is empty by default
     r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/n.png"}])
     assert statuses(r) == ["error"] and "порожній" in r["results"][0]["reason"] and gw.writes == []
+
+
+# ---------- renaming a value renames the varieties that carry it ----------
+def _rename(conn, name="Medium", dry=True):
+    return conn.catalog.rename_property_value([{"code": "000000947", "property_code": "000000004", "name": name}], b_dryRunIn=dry)
+
+
+def test_rename_value_changes_only_that_part_of_variety_names_and_reports_skips():
+    conn, gw = make_catalog()
+    gw.nodes["variety"]["var-1"]["name"] = "Чорний, M"
+    gw.nodes["variety"]["var-4"]["name"] = "рахунок вручну"          # hand-written: old text absent
+    r = _rename(conn)
+    row = r["results"][0]
+    v = row["varieties"]
+    assert row["status"] == "would_change" and gw.writes == []
+    assert [(x["was"], x["becomes"]) for x in v["renames"]] == [("Чорний, M", "Чорний, Medium")]
+    assert v["to_rename"] == 1 and v["skipped"]["forbidden"] == 1 and v["skipped"]["manual_name"] == 1 and v["skipped_total"] == 2
+    assert v["skipped_list"]["manual_name"][0]["uuid"] == "var-4"
+    r = _rename(conn, dry=False)
+    assert r["results"][0]["status"] == "changed"
+    assert gw.nodes["variety"]["var-1"]["name"] == "Чорний, Medium" and gw.nodes["variety"]["var-4"]["name"] == "рахунок вручну"
+    assert gw.nodes["variety"]["var-forb"]["name"] == "Розмір: M"
+    conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert gw.nodes["variety"]["var-1"]["name"] == "Чорний, M" and gw.nodes["value"]["v947"]["name"] == "M"
+
+
+def test_rename_value_does_not_merge_varieties_that_would_get_equal_names():
+    conn, gw = make_catalog()
+    gw.nodes["variety"]["var-5"]["name"] = "Розмір: Medium"          # sibling of var-4 (both of pv3)
+    v = _rename(conn)["results"][0]["varieties"]
+    assert [x["uuid"] for x in v["skipped_list"]["duplicate"]] == ["var-4"] and v["skipped"]["duplicate"] == 1
+    assert [x["uuid"] for x in v["renames"]] == ["var-1"]
+
+
+def test_rename_in_name_replaces_whole_tokens_only():
+    from oneCInteraction.catalog_edit_base import rename_in_name
+    assert rename_in_name("Чорний, 140см", "140см", "140 см") == ("Чорний, 140 см", "")
+    assert rename_in_name("Колір 1400, 140", "140", "150") == ("Колір 1400, 150", "")
+    assert rename_in_name("Білий / чорний, 10 унцій", "10 унцій", "10 OZ") == ("Білий / чорний, 10 OZ", "")
+    assert rename_in_name("ручна", "M", "L") == (None, "absent") and rename_in_name("M, M", "M", "L") == (None, "ambiguous")
+
+
+def test_set_property_values_on_variety_replaces_only_the_old_text_in_the_name():
+    conn, gw = make_catalog()
+    gw.nodes["variety"]["var-3"]["name"] = "Синій, M, плюш"
+    r = conn.catalog.set_property_values([{"object_type": "variety", "object_id": "var-3", "property_code": "000000004", "value_code": "000000067"}], b_dryRunIn=False)
+    assert r["results"][0]["name_new"] == "Синій, L, плюш" and gw.nodes["variety"]["var-3"]["name"] == "Синій, L, плюш"
+    gw.nodes["variety"]["var-3"]["name"] = "вручну"
+    r = conn.catalog.set_property_values([{"object_type": "variety", "object_id": "var-3", "property_code": "000000004", "value_code": "000000066"}], b_dryRunIn=False)
+    assert r["results"][0]["status"] == "changed" and "name_note" in r["results"][0] and gw.nodes["variety"]["var-3"]["name"] == "вручну"

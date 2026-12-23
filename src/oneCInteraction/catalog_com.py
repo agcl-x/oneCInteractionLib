@@ -144,6 +144,26 @@ class ComGateway(MergeGatewayMixin):
                 d["props"].append({"prop_uuid": r["propRef"], "prop_name": r.get("PropName", ""), "value": value_desc(r)})
         return list(d_out.values())
 
+    def varieties_using_value(self, s_valueUuidIn: str) -> list:
+        """Varieties (also deleted ones; the caller filters) that carry the value: nodes with owner_uuid / owner_is_product."""
+        l_rows = self._q(
+            "SELECT Х.Ссылка AS uuidRef, \"\" AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
+            "ВЫБОР КОГДА Х.Владелец ССЫЛКА Справочник.Номенклатура ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ AS OwnerIsProduct "
+            f"FROM {_REG_VALUES} AS З INNER JOIN Справочник.ХарактеристикиНоменклатуры AS Х ON З.Объект = Х.Ссылка WHERE З.Значение = &V",
+            {"V": self.ref("value", s_valueUuidIn)}, 10001)
+        if len(l_rows) > 10000:
+            raise OneCError("Значення використовують понад 10000 варіацій: перейменування варіацій за один раз не підтримується.")
+        return [to_node("variety", r) for r in l_rows]
+
+    def variety_names(self, l_ownerUuidsIn: list) -> dict:
+        """owner uuid -> [{'uuid','name'}] of the living varieties of those products."""
+        d_out = {u: [] for u in l_ownerUuidsIn}
+        for i in range(0, len(l_ownerUuidsIn), 200):
+            for r in self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, Владелец AS ownerRef FROM Справочник.ХарактеристикиНоменклатуры "
+                             "WHERE Владелец В (&O) И ПометкаУдаления = ЛОЖЬ", {"O": self._array([self.ref("nomenclature", u) for u in l_ownerUuidsIn[i:i + 200]])}, 100000):
+                d_out.setdefault(r["ownerRef"], []).append({"uuid": r["uuidRef"], "name": str(r.get("Name", "") or "")})
+        return d_out
+
     def object_props(self, s_kindIn: str, l_uuidsIn: list) -> dict:
         """uuid -> [{'prop_uuid','prop_code','prop_name','value'}] for cards or varieties (one query per 200 objects)."""
         d_out = {u: [] for u in l_uuidsIn}
