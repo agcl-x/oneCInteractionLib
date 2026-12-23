@@ -220,6 +220,14 @@ class FakeGateway:
         u = self.main.get(card)
         return copy.deepcopy(self.nodes["image"][u]) if u else None
 
+    def image_info(self, uuid):
+        n = self.nodes["image"].get(uuid)
+        return copy.deepcopy(n) if n else None
+
+    def images_of(self, cards):
+        return {c: [{"uuid": n["uuid"], "name": n["name"], "file_name": n["file_name"]} for n in self.nodes["image"].values()
+                    if n["owner_uuid"] == c and not n["deleted"]] for c in cards}
+
     def create_image(self, card, file_name, data):
         self._fail("create_image")
         self.writes.append(("create_image", card, file_name, len(data)))
