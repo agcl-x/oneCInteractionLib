@@ -103,3 +103,21 @@ def test_deletion_mark_for_cards_and_varieties_only_with_zero_stock():
                                         {"object_type": "product", "code": "00000010003"}, {"object_type": "product", "code": "00000019999"}], b_dryRunIn=False)
     assert [x.get("reason_code") or x["status"] for x in r["results"]] == ["has_stock", "has_stock", "changed", "forbidden_group"]
     assert gw.nodes["nomenclature"]["p3"]["deleted"] is True and gw.nodes["nomenclature"]["p2"]["deleted"] is False
+
+
+def test_every_batch_tool_takes_items_and_dry_run_positionally():
+    """MCP calls getattr(conn.catalog, name)(items, dry_run) for all of these: a different signature breaks the server."""
+    import inspect
+
+    from oneCInteraction.catalog_edit import CatalogEditManager
+    names = ["create_group", "update_group", "move_products", "set_deletion_mark", "create_property", "update_property", "create_property_values",
+             "rename_property_value", "set_property_values", "assign_property_to_groups", "find_references", "merge_varieties", "merge_products",
+             "move_stock_to_variety", "refresh_variety_names", "attach_product_image", "undo_operation"]
+    for n in names:
+        inspect.signature(getattr(CatalogEditManager, n)).bind(None, [], True)
+
+
+def test_find_references_accepts_the_dry_run_flag_of_the_common_call():
+    conn, gw = make_catalog()
+    r = conn.catalog.find_references([{"object_type": "product", "object_id": "00000010010"}], True)
+    assert st(r) == ["found"]
