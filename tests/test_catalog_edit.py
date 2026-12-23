@@ -408,3 +408,127 @@ def test_describe_target_has_no_credentials():
     assert conn.describe_target() == "file:fake_path"
     conn.s_oneCDatabasePath, conn.s_server, conn.s_database_name = None, "srv", "base"
     assert conn.describe_target() == "server:srv/base"
+
+
+# ---------- attach_product_image ----------
+def _png(n=64):
+    return b"\x89PNG\r\n\x1a\n" + b"\x00" * n
+
+
+@pytest.fixture
+def img_conn(monkeypatch):
+    from oneCInteraction import image_fetch
+    conn, gw = make_catalog()
+    conn.catalog_image_hosts = ("shop.example.com",)
+    st = {"fetched": [], "fail": {}}
+
+    def fake_fetch(url, hosts, max_bytes, timeout, allow_http):
+        st["fetched"].append(url)
+        if url in st["fail"]:
+            raise ValidationError(st["fail"][url])
+        return image_fetch.FetchedImage(_png(), "image/png", ".png", "ab" * 32, url, url.rsplit("/", 1)[-1])
+    monkeypatch.setattr(catalog_edit.image_fetch, "fetch_image", fake_fetch)
+    return conn, gw, st
+
+
+def test_attach_image_dry_run_reports_file_and_writes_nothing(img_conn):
+    conn, gw, st = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/a/front.png"}])
+    x = r["results"][0]
+    assert statuses(r) == ["would_change"] and r["dry_run"] is True and r["operation"] is None
+    assert x["file_name"] == "front.png" and x["size"] == len(_png()) and x["sha256"] == "ab" * 32 and x["content_type"] == "image/png" and x["main_old"] is None
+    assert "_data" not in json.dumps(x, default=str) and gw.writes == [] and conn.catalog_journal.entries() == []
+
+
+def test_attach_image_real_run_stores_file_sets_main_and_journals_without_bytes(img_conn):
+    conn, gw, _ = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/a/front.jpeg", "name": "1.jpg"}], b_dryRunIn=False)
+    assert statuses(r) == ["changed"] and r["results"][0]["op"] == "1.1"
+    u = r["results"][0]["image_uuid"]
+    assert gw.main["p1"] == u and gw.blobs[u] == _png() and gw.nodes["image"][u]["file_name"] == "1.png"      # extension follows the real type
+    e = conn.catalog_journal.entries("1")
+    assert len(e) == 1 and e[0]["kind"] == "image" and e[0]["old"] == "" and e[0]["new"]["uuid"] == u and e[0]["new"]["source_url"].endswith("front.jpeg")
+    assert "_data" not in e[0] and _png().hex() not in json.dumps(e[0])
+
+
+def test_attach_image_skips_card_with_main_image_unless_replace(img_conn):
+    conn, gw, st = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000010003", "url": "https://shop.example.com/n.png"}], b_dryRunIn=False)
+    assert statuses(r) == ["skipped"] and r["results"][0]["reason_code"] == "has_main_image" and gw.writes == [] and st["fetched"] == []
+    r = conn.catalog.attach_product_image([{"code": "00000010003", "url": "https://shop.example.com/n.png", "replace": True}], b_dryRunIn=False)
+    assert statuses(r) == ["changed"] and gw.main["p3"] != "img-old" and "img-old" in gw.nodes["image"] and not gw.nodes["image"]["img-old"]["deleted"]
+
+
+def test_attach_image_deleted_main_image_counts_as_none(img_conn):
+    conn, _, _ = img_conn
+    assert statuses(conn.catalog.attach_product_image([{"code": "00000010011", "url": "https://shop.example.com/n.png"}])) == ["would_change"]
+
+
+def test_attach_image_expected_main_image_conflict(img_conn):
+    conn, gw, _ = img_conn
+    ok = {"code": "00000010003", "url": "https://shop.example.com/n.png", "replace": True}
+    assert statuses(conn.catalog.attach_product_image([{**ok, "expected_main_image": "img-old"}])) == ["would_change"]
+    r = conn.catalog.attach_product_image([{**ok, "expected_main_image": ""}], b_dryRunIn=False)
+    assert statuses(r) == ["conflict"] and gw.writes == []
+
+
+def test_attach_image_refuses_forbidden_groups_without_downloading(img_conn):
+    conn, gw, st = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000019999", "url": "https://shop.example.com/n.png"}, {"code": "00000019998", "url": "https://shop.example.com/n.png"}], b_dryRunIn=False)
+    assert statuses(r) == ["forbidden", "forbidden"] and gw.writes == [] and st["fetched"] == []
+
+
+def test_attach_image_bad_rows_do_not_stop_batch_and_report_reason(img_conn):
+    conn, gw, st = img_conn
+    st["fail"]["https://evil.io/x.png"] = "Сайт 'evil.io' не входить до дозволених"
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://evil.io/x.png"}, {"code": "00000010001", "url": "https://evil.io/x.png"},
+                                           {"code": "nope", "url": "https://shop.example.com/n.png"}, {"code": "00000000002", "url": "https://shop.example.com/n.png"},
+                                           {"code": "00000010002", "url": "https://shop.example.com/ok.png"}], b_dryRunIn=False)
+    assert statuses(r) == ["error", "error", "error", "error", "changed"] and "не входить" in r["results"][0]["reason"]
+    assert st["fetched"].count("https://evil.io/x.png") == 1                      # a failing URL is not retried inside the batch
+    assert [w[0] for w in gw.writes] == ["create_image", "set_main_image"]
+
+
+def test_attach_image_two_rows_for_one_card_second_is_skipped_in_dry_run(img_conn):
+    conn, _, _ = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/1.png"}, {"code": "00000010001", "url": "https://shop.example.com/2.png"}])
+    assert statuses(r) == ["would_change", "skipped"]
+
+
+def test_attach_image_write_failure_leaves_no_orphan_and_card_unchanged(img_conn):
+    conn, gw, _ = img_conn
+    gw.fail_on = ("set_main_image", None)
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/1.png"}], b_dryRunIn=False)
+    assert statuses(r) == ["error"] and r["results"][0]["reason_code"] == "write_failed" and "p1" not in gw.main
+    img = [n for n in gw.nodes["image"].values() if n["owner_uuid"] == "p1"]
+    assert len(img) == 1 and img[0]["deleted"] is True and conn.catalog_journal.entries() == []
+
+
+def test_attach_image_undo_restores_previous_main_and_marks_new_deleted(img_conn):
+    conn, gw, _ = img_conn
+    conn.catalog.attach_product_image([{"code": "00000010003", "url": "https://shop.example.com/n.png", "replace": True},
+                                       {"code": "00000010001", "url": "https://shop.example.com/m.png"}], b_dryRunIn=False)
+    new3, new1 = gw.main["p3"], gw.main["p1"]
+    assert statuses(conn.catalog.undo_operation(1)) == ["would_change"] * 2
+    assert statuses(conn.catalog.undo_operation(1, b_dryRunIn=False)) == ["changed"] * 2
+    assert gw.main["p3"] == "img-old" and "p1" not in gw.main and gw.nodes["image"][new3]["deleted"] and gw.nodes["image"][new1]["deleted"]
+
+
+def test_attach_image_undo_conflicts_when_main_image_changed_later(img_conn):
+    conn, gw, _ = img_conn
+    conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/m.png"}], b_dryRunIn=False)
+    gw.main["p1"] = "img-old"
+    r = conn.catalog.undo_operation(1, b_dryRunIn=False)
+    assert statuses(r) == ["conflict"] and gw.main["p1"] == "img-old"
+
+
+def test_attach_image_refused_on_read_only_connection(img_conn):
+    conn2, _ = make_catalog(read_only=True)
+    with pytest.raises(ReadOnlyError):
+        conn2.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/n.png"}], b_dryRunIn=False)
+
+
+def test_attach_image_real_fetch_refuses_when_no_hosts_configured():
+    conn, gw = make_catalog()                       # catalog_image_hosts is empty by default
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/n.png"}])
+    assert statuses(r) == ["error"] and "порожній" in r["results"][0]["reason"] and gw.writes == []
