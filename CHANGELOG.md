@@ -65,6 +65,9 @@ New `Connection` attributes: `catalog_forbidden_codes`, `catalog_journal_path` (
 `catalog_property_assignments`, `catalog_assignment_register`; new `Connection.describe_target()` (database without credentials).
 Nothing existing changes. `assign_property_to_groups` is unverified against a real base: the register `НазначенияСвойствОбъектов` is not in the metadata dump.
 
+### Fixed: pictures are stored as Картинка (the card form assigned the stored value to ЭлементыФормы.ОсновноеИзображение.Картинка and failed on ДвоичныеДанные)
+New files go into Хранилище as `Картинка` (`Connection.catalog_image_storage = "picture"`, `"binary"` restores the old behaviour). `fix_product_images` also rewrites files that hold ДвоичныеДанные; `list_product_images(codes, b_checkStorageIn=True)` shows `storage_type`; `set_main_product_image` refuses such files.
+
 ### Fixed: pictures are now stored with ВидДанных = «Изображение»; new `catalog.fix_product_images`
 Pictures written by earlier versions had an empty data kind, and the 1C card form failed with «Невідповідність типів» (`ЭлементыФормы.ОсновноеИзображение`). New files get the kind; `fix_product_images` repairs the old ones (journal and undo); `set_main_product_image` refuses files without the kind.
 

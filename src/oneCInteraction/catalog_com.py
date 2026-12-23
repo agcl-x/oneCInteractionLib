@@ -332,6 +332,44 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
         s_img = l_rows[0].get("imgRef", "") if l_rows else ""
         return self.image_info(s_img) if s_img else None
 
+    def _new_storage(self, s_pathIn: str, s_modeIn: str = ""):
+        """ValueStorage with the file as Картинка (what the 1C card form assigns to ЭлементыФормы.ОсновноеИзображение.Картинка) or as ДвоичныеДанные."""
+        s_mode = s_modeIn or getattr(self.conn, "catalog_image_storage", "picture")
+        try:
+            c_val = self.c_v8.NewObject("Picture" if s_mode == "picture" else "BinaryData", s_pathIn)
+        except Exception as e:
+            raise OneCError(f"Не вдалося створити {'Картинка' if s_mode == 'picture' else 'ДвоичныеДанные'} з файла: {e}") from e
+        return self.c_v8.NewObject("ValueStorage", c_val)
+
+    def image_storage_type(self, s_imageUuidIn: str):
+        """('picture' | 'binary' | 'empty' | 'unknown', raw type name) of what the storage item holds in Хранилище."""
+        c_val = self.ref("image", s_imageUuidIn).Хранилище.Get()
+        if c_val is None:
+            return "empty", ""
+        s_raw = str(self.c_v8.String(self.c_v8.TypeOf(c_val)))
+        s_low = s_raw.lower()
+        return ("picture" if ("картин" in s_low or "picture" in s_low) else "binary" if ("двоич" in s_low or "binary" in s_low) else "unknown"), s_raw
+
+    def convert_image_storage(self, s_imageUuidIn: str, s_toIn: str) -> None:
+        """Rewrites the storage item's content as 'picture' or 'binary' (same bytes, other 1C type)."""
+        import os
+        import tempfile
+        c_obj = self.ref("image", s_imageUuidIn).GetObject()
+        c_val = c_obj.Хранилище.Get()
+        if c_val is None:
+            raise OneCError("У файла порожнє сховище, конвертувати нічого.")
+        n_fd, s_tmp = tempfile.mkstemp()
+        os.close(n_fd)
+        try:
+            c_val.Write(s_tmp)
+            c_obj.Хранилище = self._new_storage(s_tmp, s_toIn)
+            self.conn.com_write(c_obj, "зображення (тип збереженого значення)")
+        finally:
+            try:
+                os.remove(s_tmp)
+            except OSError:
+                pass
+
     def create_image(self, s_cardUuidIn: str, s_fileNameIn: str, b_dataIn: bytes) -> dict:
         """Stores the bytes as a new storage item owned by the card (not yet the main image)."""
         import os
@@ -345,7 +383,7 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
         try:
             with os.fdopen(n_fd, "wb") as f:
                 f.write(b_dataIn)
-            c_img.Хранилище = self.c_v8.NewObject("ValueStorage", self.c_v8.NewObject("BinaryData", s_tmp))
+            c_img.Хранилище = self._new_storage(s_tmp)
             self.conn.com_write(c_img, f"зображення '{s_fileNameIn}'")
         finally:
             try:

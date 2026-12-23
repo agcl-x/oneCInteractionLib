@@ -229,6 +229,15 @@ class FakeGateway:
         return {c: [{"uuid": n["uuid"], "name": n["name"], "file_name": n["file_name"], "kind": n.get("kind", "Изображение")} for n in self.nodes["image"].values()
                     if n["owner_uuid"] == c and not n["deleted"]] for c in cards}
 
+    def image_storage_type(self, uuid):
+        s = self.nodes["image"][uuid].get("storage", "picture")
+        return s, {"picture": "Картинка", "binary": "Двоичные данные"}.get(s, "")
+
+    def convert_image_storage(self, uuid, to):
+        self._fail("convert_image_storage")
+        self.writes.append(("convert_image_storage", uuid, to))
+        self.nodes["image"][uuid]["storage"] = to
+
     def set_image_kind(self, uuid, on):
         self._fail("set_image_kind")
         self.writes.append(("set_image_kind", uuid, on))
@@ -237,7 +246,7 @@ class FakeGateway:
     def create_image(self, card, file_name, data):
         self._fail("create_image")
         self.writes.append(("create_image", card, file_name, len(data)))
-        n = self._new("image", {"name": file_name, "file_name": file_name, "owner_uuid": card, "deleted": False, "kind": "Изображение"})
+        n = self._new("image", {"name": file_name, "file_name": file_name, "owner_uuid": card, "deleted": False, "kind": "Изображение", "storage": "picture"})
         self.blobs[n["uuid"]] = data
         return n
 

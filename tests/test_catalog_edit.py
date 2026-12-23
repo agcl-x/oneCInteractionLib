@@ -743,7 +743,7 @@ def test_fix_product_images_sets_kind_only_where_empty_and_undo_restores(img_con
     gw.nodes["image"]["img-w"] = {"uuid": "img-w", "name": "x.webp", "file_name": "x.webp", "owner_uuid": "p1", "deleted": False, "kind": ""}
     rows = [{"code": "00000010001"}, {"code": "00000010003"}, {"code": "00000019999"}]
     r = conn.catalog.fix_product_images(rows)
-    assert statuses(r) == ["would_change", "skipped", "forbidden"] and r["results"][0]["files"] == ["1.jpg"] and r["results"][0]["skipped_files"] == ["x.webp"] and gw.writes == []
+    assert statuses(r) == ["would_change", "skipped", "forbidden"] and [f["file"] for f in r["results"][0]["files"]] == ["1.jpg"] and r["results"][0]["skipped_files"] == ["x.webp"] and gw.writes == []
     assert r["results"][1]["reason_code"] == "nothing_to_fix"
     assert statuses(conn.catalog.fix_product_images(rows, b_dryRunIn=False)) == ["changed", "skipped", "forbidden"]
     assert gw.nodes["image"]["img-bad"]["kind"] == "Изображение" and gw.nodes["image"]["img-w"]["kind"] == ""
@@ -758,3 +758,35 @@ def test_set_main_refuses_image_without_kind_and_list_shows_it(img_conn):
     assert statuses(r) == ["error"] and r["results"][0]["reason_code"] == "image_kind_empty"
     img = {i["uuid"]: i for i in conn.catalog.list_product_images(["00000010003"])["cards"][0]["images"]}
     assert img["img-bad"]["opens_in_1c"] is False and img["img-old"]["opens_in_1c"] is True
+
+
+def test_fix_product_images_converts_binary_storage_to_picture_and_undo_restores(img_conn):
+    conn, gw, _ = img_conn
+    _broken(gw, kind="Изображение")                       # kind is fine, but the content is ДвоичныеДанные
+    gw.nodes["image"]["img-bad"]["storage"] = "binary"
+    r = conn.catalog.fix_product_images([{"code": "00000010001"}])
+    f = r["results"][0]["files"][0]
+    assert statuses(r) == ["would_change"] and f["storage"] == "binary" and f["kind_empty"] is False and gw.writes == []
+    assert statuses(conn.catalog.fix_product_images([{"code": "00000010001"}], b_dryRunIn=False)) == ["changed"]
+    assert gw.nodes["image"]["img-bad"]["storage"] == "picture" and gw.nodes["image"]["img-bad"]["kind"] == "Изображение"
+    assert statuses(conn.catalog.fix_product_images([{"code": "00000010001"}], b_dryRunIn=False)) == ["skipped"]
+    assert statuses(conn.catalog.undo_operation(1, b_dryRunIn=False)) == ["changed"] and gw.nodes["image"]["img-bad"]["storage"] == "binary"
+
+
+def test_fix_product_images_does_both_fixes_in_one_row(img_conn):
+    conn, gw, _ = img_conn
+    _broken(gw)                                           # empty kind
+    gw.nodes["image"]["img-bad"]["storage"] = "binary"
+    conn.catalog.fix_product_images([{"code": "00000010001"}], b_dryRunIn=False)
+    n = gw.nodes["image"]["img-bad"]
+    assert (n["kind"], n["storage"]) == ("Изображение", "picture") and len(conn.catalog_journal.entries("1")) == 2
+
+
+def test_set_main_refuses_binary_storage_and_list_can_show_storage_type(img_conn):
+    conn, gw, _ = img_conn
+    gw.nodes["image"]["img-b"] = {"uuid": "img-b", "name": "b.png", "file_name": "b.png", "owner_uuid": "p3", "deleted": False, "kind": "Изображение", "storage": "binary"}
+    r = conn.catalog.set_main_product_image([{"code": "00000010003", "image_uuid": "img-b"}])
+    assert statuses(r) == ["error"] and r["results"][0]["reason_code"] == "image_storage_binary"
+    imgs = {i["uuid"]: i for i in conn.catalog.list_product_images(["00000010003"], True)["cards"][0]["images"]}
+    assert imgs["img-b"]["storage_type"] == "binary" and imgs["img-old"]["storage_type"] == "picture"
+    assert "storage_type" not in conn.catalog.list_product_images(["00000010003"])["cards"][0]["images"][0]
