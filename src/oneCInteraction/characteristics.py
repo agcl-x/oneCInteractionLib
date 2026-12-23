@@ -139,13 +139,13 @@ class CharacteristicsManager:
         except Exception:
             pass  # no kind readable: product owner only
         l_rows = c_conn.query_rows(
-            "SELECT Х.Код AS Code, Х.Наименование AS Name, Х.Ссылка AS uuidRef, З.Свойство.Наименование AS PropName, "
+            "SELECT NULL AS Code, Х.Наименование AS Name, Х.Ссылка AS uuidRef, З.Свойство.Наименование AS PropName, "
             "PRESENTATION(З.Значение) AS ValName FROM Справочник.ХарактеристикиНоменклатуры AS Х "
             "LEFT JOIN РегистрСведений.ЗначенияСвойствОбъектов AS З ON З.Объект = Х.Ссылка "
             f"WHERE Х.ПометкаУдаления = ЛОЖЬ AND {s_owner}", d_params, 5000)
         d_out = {}
         for r in l_rows:
-            d = d_out.setdefault(r.get("uuidRef", ""), {"code": r.get("Code", ""), "name": r.get("Name", ""), "uuid": r.get("uuidRef", ""), "properties": []})
+            d = d_out.setdefault(r.get("uuidRef", ""), {"code": r.get("uuidRef", ""), "name": r.get("Name", ""), "uuid": r.get("uuidRef", ""), "properties": []})
             if r.get("PropName"):
                 d["properties"].append({"name": r["PropName"], "value": r.get("ValName", "")})
         return list(d_out.values())
