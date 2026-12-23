@@ -411,6 +411,7 @@ Batch tools for editing groups, cards, properties and varieties. Every method ta
 | `set_property_values` | `{object_type: product\|variety, object_id, property_code, value_code\|value_uuid\|value\|clear, expected_value_code?}` |
 | `assign_property_to_groups` | `{property_code, group_codes, assigned?}` (register not in the metadata dump: run a dry run first) |
 | `fix_product_images` | `{code}`: repairs the card's pictures written by earlier versions (empty data kind, content stored as ДвоичныеДанные instead of Картинка) so the card form opens again |
+| `rename_product_images` | `{code}`: gives the card's pictures the running numbers 1, 2, 3 … as «Наименование» (what 1C shows as «Описание изображения»); the files named «1.png» etc. are renumbered |
 | `set_main_product_image` | `{code, image_uuid, expected_main_image?}`: makes one of the card's existing pictures the main one (formats 1C opens only) |
 | `list_product_images(codes)` | read only: pictures of cards `[{uuid, name, file_name, is_main, opens_in_1c}]`, `main_image`, `forbidden` |
 | `attach_product_image` | `{code, url, name?, set_as_main?, replace?, expected_main_image?}`: `set_as_main=false` only adds the file, the main image stays; downloads the picture on the server and stores it as the card's main image (see below) |

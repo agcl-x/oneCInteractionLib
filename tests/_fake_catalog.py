@@ -243,10 +243,15 @@ class FakeGateway:
         self.writes.append(("set_image_kind", uuid, on))
         self.nodes["image"][uuid]["kind"] = "Изображение" if on else ""
 
-    def create_image(self, card, file_name, data):
+    def set_image_title(self, uuid, title):
+        self._fail("set_image_title")
+        self.writes.append(("set_image_title", uuid, title))
+        self.nodes["image"][uuid]["name"] = title
+
+    def create_image(self, card, file_name, data, title=""):
         self._fail("create_image")
         self.writes.append(("create_image", card, file_name, len(data)))
-        n = self._new("image", {"name": file_name, "file_name": file_name, "owner_uuid": card, "deleted": False, "kind": "Изображение", "storage": "picture"})
+        n = self._new("image", {"name": title or file_name, "file_name": file_name, "owner_uuid": card, "deleted": False, "kind": "Изображение", "storage": "picture"})
         self.blobs[n["uuid"]] = data
         return n
 
