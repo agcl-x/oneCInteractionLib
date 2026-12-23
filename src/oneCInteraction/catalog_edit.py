@@ -443,8 +443,6 @@ class CatalogEditManager(CatalogMergeMixin):
             d_row = {"_tool": "move_products", "code": d_c["code"], "uuid": d_c["uuid"], "product": d_c["name"], "group_old": _view(d_cur) if d_cur else None}
             if c_ctx.in_forbidden(d_c):
                 return _Plan.refuse("forbidden", "forbidden_group", "Картка лежить у забороненій групі.", **d_row)
-            if d_c["deleted"]:
-                raise ValidationError("Картка позначена на видалення.")
             c_c = self._check_expected(d, "expected_group_code", d_cur["code"] if d_cur else "")
             if c_c:
                 c_c.row = {**c_c.row, **d_row}
@@ -465,6 +463,10 @@ class CatalogEditManager(CatalogMergeMixin):
                     return c_f
             if d_new["deleted"]:
                 raise ValidationError("Група призначення позначена на видалення.")
+            if d_c["deleted"]:
+                if not b_protected_ok:
+                    raise ValidationError("Картка позначена на видалення.")
+                d_row["card_marked_deleted"] = True         # moving into the protected group is allowed for such cards; the mark stays
             if d_new["uuid"] == d_c["parent_uuid"]:
                 return _Plan("skipped", "Картка вже в цій групі.", "unchanged", d_row)
             s_old_parent = d_c["parent_uuid"]

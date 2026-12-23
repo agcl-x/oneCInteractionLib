@@ -638,3 +638,16 @@ def test_cards_already_in_protected_groups_are_never_moved_even_with_the_flag():
     r = conn.catalog.move_products([{"code": "00000019999", "group_code": "00000004525", "allow_protected_target": True},
                                     {"code": "00000019999", "group_code": "00000000003", "allow_protected_target": True}])
     assert statuses(r) == ["forbidden", "forbidden"]
+
+
+def test_deleted_card_can_move_into_the_protected_group_and_keeps_its_mark():
+    conn, gw = make_catalog()
+    gw.nodes["nomenclature"]["p1"]["deleted"] = True
+    plain = conn.catalog.move_products([{"code": "00000010001", "group_code": "00000000003"}])
+    assert statuses(plain) == ["error"]                                   # without the flag a marked card is still refused
+    item = {"code": "00000010001", "group_code": "00000004525", "allow_protected_target": True}
+    r = conn.catalog.move_products([item], b_dryRunIn=False)
+    assert statuses(r) == ["changed"] and r["results"][0]["card_marked_deleted"] is True
+    assert gw.nodes["nomenclature"]["p1"]["parent_uuid"] == "g-forb" and gw.nodes["nomenclature"]["p1"]["deleted"] is True
+    conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert gw.nodes["nomenclature"]["p1"]["parent_uuid"] == "g-sneak" and gw.nodes["nomenclature"]["p1"]["deleted"] is True
