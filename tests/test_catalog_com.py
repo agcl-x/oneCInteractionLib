@@ -206,6 +206,7 @@ def test_image_storage_type_uses_type_name_when_available():
     ref.IsEmpty = lambda: False
     ref.Хранилище.Get.return_value = object()
     v8.Catalogs.ХранилищеДополнительнойИнформации.GetRef.return_value = ref
+    v8.TypeOf = lambda x: "type"
     v8.String = MagicMock(side_effect=lambda t: "Двоичные данные")
     assert gw.image_storage_type("u")[0] == "binary"
     v8.String = MagicMock(side_effect=lambda t: "Картинка")
