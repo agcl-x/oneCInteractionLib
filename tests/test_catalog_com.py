@@ -133,3 +133,17 @@ def test_no_query_has_an_empty_column_before_as():
     gw.varieties_using_value("u-v")
     gw.variety_names(["u-n"])
     assert v8.l_queries and all(not re.search(r"(^|,)\s*AS\s", q[0] if isinstance(q, tuple) else str(q)) for q in v8.l_queries)
+
+
+def test_document_rows_probes_the_sections_and_maps_the_rows():
+    def rows(text, params):
+        if "WHERE Т.Номенклатура = &P" in text and "Документ.ЗаказПоставщику.Товары" in text:
+            return [{"docRef": FakeRef(s_uuid="d1"), "Num": "00000000079", "Dt": "2022-02-10T18:31:42", "Posted": True, "Del": False, "Line": 11, "varRef": FakeRef(s_uuid="v1"), "VarName": "36",
+                     "unitRef": FakeRef(s_uuid="u1"), "UnitName": "Пара", "UnitCoef": 1, "classRef": FakeRef(s_uuid="c1"), "Qty": 2, "Sum": 148}]
+        return []
+    conn, gw, v8 = gateway(rows)
+    l_docs = gw.document_rows("u-n")
+    assert len(l_docs) == 1 and l_docs[0]["doc"] == "ЗаказПоставщику" and l_docs[0]["posted"] is True
+    assert l_docs[0]["lines"][0] == {"line": 11, "variety_uuid": "v1", "variety_name": "36", "unit_uuid": "u1", "unit_name": "Пара", "unit_coef": 1,
+                                     "unit_class": "c1", "qty": 2, "sum": 148}
+    assert any(s["doc"] == "УстановкаЦенНоменклатуры" and s["readonly"] for s in gw.doc_sections())

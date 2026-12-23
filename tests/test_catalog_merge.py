@@ -1,3 +1,4 @@
+from oneCInteraction.errors import OneCError
 from _fake_catalog import make_catalog
 
 
@@ -121,3 +122,97 @@ def test_find_references_accepts_the_dry_run_flag_of_the_common_call():
     conn, gw = make_catalog()
     r = conn.catalog.find_references([{"object_type": "product", "object_id": "00000010010"}], True)
     assert st(r) == ["found"]
+
+
+# ---------- replace_product_in_documents ----------
+def _repl(conn, dry=True, **kw):
+    return conn.catalog.replace_product_in_documents([{"source_code": "00000010011", "target_code": "00000010010", **kw}], b_dryRunIn=dry)
+
+
+def test_replace_dry_run_lists_documents_rows_stock_and_changes_nothing():
+    conn, gw = make_catalog()
+    r = _repl(conn)
+    x = r["results"][0]
+    assert x["status"] == "would_change" and gw.writes == [] and x["documents_count"] == 2
+    assert {d["document"] for d in x["documents"]} == {"ЗаказПоставщику", "ПоступлениеТоваровУслуг"}
+    row = x["documents"][0]["rows"][0]
+    assert row["was"]["product"] == "00000010011" and row["becomes"]["product"] == "00000010010" and row["becomes"]["variety"] == "Розмір: M"
+    assert x["to_repost"] == ["ЗаказПоставщику №00000000079"] and [p["document"] for p in x["price_documents"]] == ["УстановкаЦенНоменклатуры"]
+    assert "визначити не можна" in x["cost_note"] and x["prices_untouched"] is True
+
+
+def test_replace_edits_documents_keeps_stock_total_and_undo_restores():
+    conn, gw = make_catalog()
+    r = _repl(conn, dry=False)
+    assert st(r) == ["changed"], r
+    d = {x["uuid"]: x for x in gw.fdocs}
+    assert d["d-order"]["lines"][0]["product"] == "pv" and d["d-order"]["lines"][0]["variety_uuid"] == "var-1" and d["d-order"]["lines"][0]["unit_uuid"] == "u-pv"
+    assert d["d-recv"]["lines"][0]["product"] == "pv" and d["d-recv"]["posted"] is False
+    assert d["d-price"]["lines"][0]["product"] == "pv2"                                    # price documents are not touched
+    assert total(gw, "pv2") == 0 and total(gw, "pv") == 9.0
+    assert sum(1 for e in conn.catalog_journal.entries() if e["kind"] == "docedit") == 2
+    u = conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert all(x["status"] == "changed" for x in u["results"]), u
+    assert d["d-order"]["lines"][0]["product"] == "pv2" and total(gw, "pv2") == 1.0 and total(gw, "pv") == 8.0 and d["d-order"]["lines"][0]["unit_uuid"] == "u-pv2"
+
+
+def test_replace_stops_on_unit_variety_and_forbidden_without_changes():
+    conn, gw = make_catalog()
+    gw.units["pv"][0]["coef"] = 2.0
+    assert _repl(conn)["results"][0]["reason_code"] == "unit_differs"
+    gw.units["pv"][0]["coef"] = 1.0
+    gw.nodes["variety"]["var-2"]["name"] = "x"
+    gw.reg[("var-2", "pr-size")] = gw._desc("v947")                                       # two equal candidates
+    assert _repl(conn)["results"][0]["reason_code"] == "variety_ambiguous"
+    r = _repl(conn, variety_map=[{"source_variety_uuid": "var-3", "target_variety_uuid": "var-2"}])
+    assert r["results"][0]["status"] == "would_change"
+    gw.reg.pop(("var-2", "pr-size")); gw.reg.pop(("var-1", "pr-size"))
+    assert _repl(conn)["results"][0]["reason_code"] == "variety_not_found"
+    conn2, gw2 = make_catalog()
+    assert conn2.catalog.replace_product_in_documents([{"source_code": "00000019998", "target_code": "00000010010"}])["results"][0]["reason_code"] == "forbidden_group"
+    assert gw.writes == [] and gw2.writes == []
+
+
+def test_replace_rolls_the_whole_pair_back_on_failure_and_names_the_reason():
+    conn, gw = make_catalog()
+    gw.stock_rows_before = copy_rows = [dict(r) for r in gw.stock_rows]
+    orig = gw.edit_document
+    calls = []
+
+    def flaky(doc, uuid, *a):
+        calls.append(uuid)
+        if len(calls) == 2:
+            raise OneCError("Дата документа в закритому періоді")
+        return orig(doc, uuid, *a)
+    gw.edit_document = flaky
+    r = _repl(conn, dry=False)
+    assert st(r) == ["error"] and r["results"][0]["reason_code"] == "period_closed"
+    assert {x["uuid"]: x["lines"][0]["product"] for x in gw.fdocs if x["uuid"] != "d-price"} == {"d-order": "pv2", "d-recv": "pv2"}
+    assert gw.stock_rows == copy_rows and conn.catalog_journal.entries() == []
+
+
+def test_replace_checks_stock_after_posting():
+    conn, gw = make_catalog()
+    gw.post_drops_stock = True                                                            # the posting did not move the stock
+    r = _repl(conn, dry=False)
+    assert st(r) == ["error"] and r["results"][0]["reason_code"] == "stock_check_failed"
+    assert total(gw, "pv2") == 1.0 and gw.fdocs[0]["lines"][0]["product"] == "pv2"
+
+
+def test_replace_refuses_a_new_negative_balance():
+    conn, gw = make_catalog()
+    gw.stock_rows[:] = [r for r in gw.stock_rows if r["product"] != "pv2"]
+    gw.stock_rows.append({"product": "pv2", "variety": "var-3", "wh": "w1", "qty": 1.0})
+    gw.stock_rows.append({"product": "pv", "variety": "var-1", "wh": "w1", "qty": -3.0})         # target variety already below zero: no new minus is created
+    gw.stock_rows.append({"product": "pv", "variety": "var-2", "wh": "w1", "qty": 0.0})
+    assert st(_repl(conn, dry=False)) == ["changed"]
+    conn2, gw2 = make_catalog()
+    orig = gw2.edit_document
+
+    def drain(doc, uuid, table, edits, posted):
+        orig(doc, uuid, table, edits, posted)
+        gw2.stock_rows.append({"product": "pv", "variety": "var-1", "wh": "w2", "qty": -1.0})
+        gw2.stock_rows.append({"product": "pv2", "variety": "var-3", "wh": "w2", "qty": 1.0})
+    gw2.edit_document = drain
+    r = _repl(conn2, dry=False)
+    assert st(r) == ["error"] and r["results"][0]["reason_code"] in ("negative_stock", "stock_check_failed")

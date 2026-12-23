@@ -78,6 +78,19 @@ class FakeGateway:
         self.orders = {}
         self.docs = {}
         self.doc_configs = []
+        # replace_product_in_documents
+        self.units = {"pv2": [{"uuid": "u-pv2", "name": "Пара", "coef": 1.0, "class": "2010"}], "pv": [{"uuid": "u-pv", "name": "Пара", "coef": 1.0, "class": "2010"}],
+                      "pv3": [{"uuid": "u-pv3", "name": "Пара", "coef": 1.0, "class": "2010"}]}
+        self.fdocs = [
+            {"doc": "ЗаказПоставщику", "table": "Товары", "uuid": "d-order", "number": "00000000079", "date": "2022-02-10T18:31:42", "posted": True, "deleted": False,
+             "readonly": False, "wh": "w1", "lines": [{"line": 1, "product": "pv2", "variety_uuid": "var-3", "unit_uuid": "u-pv2", "qty": 1.0, "sum": 74.0}]},
+            {"doc": "ПоступлениеТоваровУслуг", "table": "Товары", "uuid": "d-recv", "number": "00000000110", "date": "2022-02-10T18:04:34", "posted": False, "deleted": False,
+             "readonly": False, "wh": "w1", "lines": [{"line": 1, "product": "pv2", "variety_uuid": "var-3", "unit_uuid": "u-pv2", "qty": 2.0, "sum": 148.0}]},
+            {"doc": "УстановкаЦенНоменклатуры", "table": "Товары", "uuid": "d-price", "number": "00000000005", "date": "2022-03-01T10:00:00", "posted": True, "deleted": False,
+             "readonly": True, "wh": "", "lines": [{"line": 1, "product": "pv2", "variety_uuid": "", "unit_uuid": "", "qty": None, "sum": None}]}]
+        self.settlements = 100.0
+        self.post_drops_stock = False       # simulate a posting that does not move the stock
+        self.in_tx = None
         self.nodes["image"] = {"img-old": {"uuid": "img-old", "name": "old.jpg", "file_name": "old.jpg", "owner_uuid": "p3", "deleted": False},
                                "img-dead": {"uuid": "img-dead", "name": "dead.jpg", "file_name": "dead.jpg", "owner_uuid": "pv2", "deleted": True}}
         self.main = {"p3": "img-old", "pv2": "img-dead"}      # card uuid -> main image uuid
@@ -227,6 +240,57 @@ class FakeGateway:
     def set_assignment(self, prop, group, on):
         self.writes.append(("set_assignment", prop, group, on))
         (self.assignments.add if on else self.assignments.discard)((prop, group))
+
+    # ---- replace_product_in_documents -------------------------------------------
+    def document_rows(self, product):
+        out = []
+        for d in self.fdocs:
+            lines = [dict(variety_name=self.nodes["variety"][ln["variety_uuid"]]["name"] if ln["variety_uuid"] else "",
+                          unit_name="Пара" if ln["unit_uuid"] else "", unit_coef=1.0, unit_class="2010", **ln) for ln in d["lines"] if ln["product"] == product]
+            if lines:
+                out.append({**{k: d[k] for k in ("doc", "table", "uuid", "number", "date", "posted", "deleted", "readonly")}, "lines": lines})
+        return out
+
+    def units_of(self, product):
+        return copy.deepcopy(self.units.get(product, []))
+
+    def stock_balances(self, products):
+        return [{"product_uuid": p, **r} for p in products for r in self.stock_of("nomenclature", p)]
+
+    def settlements_total(self):
+        return self.settlements
+
+    def tx_begin(self):
+        self.in_tx = copy.deepcopy((self.fdocs, self.stock_rows))
+
+    def tx_commit(self):
+        self.in_tx = None
+
+    def tx_rollback(self):
+        self.fdocs, self.stock_rows = self.in_tx
+        self.in_tx = None
+
+    def edit_document(self, doc, uuid, table, edits, posted):
+        self._fail("edit_document")
+        self.writes.append(("edit_document", doc, uuid))
+        d = next(x for x in self.fdocs if x["uuid"] == uuid)
+        for e in edits:
+            ln = next(x for x in d["lines"] if x["line"] == e["line"])
+            if posted and not self.post_drops_stock:
+                self._shift(ln["product"], ln["variety_uuid"], d["wh"], -ln["qty"])
+                self._shift(e["product"], e["variety"] if e["variety"] is not None else ln["variety_uuid"], d["wh"], ln["qty"])
+            ln["product"] = e["product"]
+            if e["variety"] is not None:
+                ln["variety_uuid"] = e["variety"]
+            if e["unit"] is not None:
+                ln["unit_uuid"] = e["unit"]
+
+    def _shift(self, product, variety, wh, qty):
+        self.stock_rows.append({"product": product, "variety": variety, "wh": wh, "qty": qty})
+
+    def document_lines_state(self, doc, uuid, table, lines):
+        d = next(x for x in self.fdocs if x["uuid"] == uuid)
+        return [{"line": ln["line"], "product_uuid": ln["product"], "variety_uuid": ln["variety_uuid"], "unit_uuid": ln["unit_uuid"]} for ln in d["lines"] if ln["line"] in lines]
 
     # ---- part 2 -----------------------------------------------------------
     def stock_of(self, kind, uuid):
