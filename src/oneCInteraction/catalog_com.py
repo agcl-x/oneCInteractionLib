@@ -7,6 +7,7 @@ is NOT in that dump, so its fields are probed at run time (see `assignment_schem
 from ._com import uuid_of
 from .errors import NotFoundError, OneCError, ValidationError
 from .log import log_sys
+from .catalog_com_merge import MergeGatewayMixin
 
 _KINDS = {
     "nomenclature": ("Справочник.Номенклатура", "Catalogs", "Номенклатура",
@@ -14,6 +15,7 @@ _KINDS = {
     "variety": ("Справочник.ХарактеристикиНоменклатуры", "Catalogs", "ХарактеристикиНоменклатуры",
                 "Владелец AS ownerRef, ВЫБОР КОГДА Владелец ССЫЛКА Справочник.Номенклатура ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ AS OwnerIsProduct"),
     "value": ("Справочник.ЗначенияСвойствОбъектов", "Catalogs", "ЗначенияСвойствОбъектов", "Владелец AS ownerRef"),
+    "attachment": ("Справочник.ХранилищеДополнительнойИнформации", "Catalogs", "ХранилищеДополнительнойИнформации", "Объект AS objectRef"),
     "property": ("ПланВидовХарактеристик.СвойстваОбъектов", "ChartsOfCharacteristicTypes", "СвойстваОбъектов",
                  'НазначениеСвойства AS assignmentRef, ISNULL(НазначениеСвойства.Наименование, "") AS AssignmentName'),
 }
@@ -42,7 +44,7 @@ def value_desc(r: dict):
     return None if v is None or v == "" else v
 
 
-class ComGateway:
+class ComGateway(MergeGatewayMixin):
     """Real 1C access. One instance per Connection; all methods must run in the connection's COM thread."""
 
     def __init__(self, c_connectionIn):

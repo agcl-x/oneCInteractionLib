@@ -65,6 +65,19 @@ class FakeGateway:
             self.reg[(u, pr)] = self._desc(v)
         self.reg[("p2", "pr-weight")] = 42.0
         self.usage_override = {}
+        # part 2: stock, prices, barcodes, attachments, orders, documents
+        self.stock_rows = [{"product": "pv", "variety": "var-1", "wh": "w1", "qty": 5.0}, {"product": "pv", "variety": "var-2", "wh": "w1", "qty": 3.0},
+                           {"product": "pv3", "variety": "var-4", "wh": "w1", "qty": 2.0}, {"product": "p2", "variety": "", "wh": "w1", "qty": 7.0},
+                           {"product": "pv2", "variety": "var-3", "wh": "w1", "qty": 1.0}]
+        self.prices = [{"id": "pr1", "owner": "pv3", "variety": "var-4", "price_type": "Роздріб", "price": 100.0},
+                       {"id": "pr2", "owner": "pv3", "variety": "var-5", "price_type": "Роздріб", "price": 100.0},
+                       {"id": "pr3", "owner": "pv", "variety": "var-1", "price_type": "Роздріб", "price": 90.0}]
+        self.barcodes = [{"id": "b1", "owner": "pv3", "variety": "var-4", "barcode": "111"}, {"id": "b2", "owner": "pv3", "variety": "var-5", "barcode": "222"},
+                         {"id": "b3", "owner": "p1", "variety": "", "barcode": "333"}]
+        self.attachments = {"att1": "p1"}
+        self.orders = {}
+        self.docs = {}
+        self.doc_configs = []
 
     def _desc(self, u):
         v = self.nodes["value"][u]
@@ -184,6 +197,83 @@ class FakeGateway:
     def set_assignment(self, prop, group, on):
         self.writes.append(("set_assignment", prop, group, on))
         (self.assignments.add if on else self.assignments.discard)((prop, group))
+
+    # ---- part 2 -----------------------------------------------------------
+    def stock_of(self, kind, uuid):
+        agg = {}
+        for r in self.stock_rows:
+            if (kind == "nomenclature" and r["product"] == uuid) or (kind == "variety" and r["variety"] == uuid):
+                k = (r["wh"], r["variety"] if kind == "nomenclature" else "")
+                agg[k] = agg.get(k, 0.0) + r["qty"]
+        return [{"warehouse": k[0].upper(), "warehouse_uuid": k[0], "qty": q, "variety_uuid": k[1]} for k, q in agg.items() if abs(q) > 1e-9]
+
+    def open_orders(self, kind, uuid):
+        return self.orders.get(uuid, 0)
+
+    def reference_counts(self, kind, uuid):
+        return {"documents": {"РеализацияТоваровУслуг": 2}, "prices": len(self.prices_of(kind, uuid)), "barcodes": 0, "unavailable": []}
+
+    def prices_of(self, kind, uuid):
+        key = "owner" if kind == "nomenclature" else "variety"
+        return [{"price_type": p["price_type"], "price": p["price"], "variety_uuid": p["variety"]} for p in self.prices if p[key] == uuid]
+
+    def barcodes_of(self, product_uuid):
+        return [{"barcode": b["barcode"], "variety_uuid": b["variety"]} for b in self.barcodes if b["owner"] == product_uuid]
+
+    def attachments_of(self, product_uuid):
+        return [u for u, o in self.attachments.items() if o == product_uuid]
+
+    def move_records(self, reg, from_owner, from_char, to_owner, to_char, keys=None):
+        self._fail("move_records", reg)
+        self.writes.append(("move_records", reg, from_owner, from_char, to_owner, to_char))
+        rows = self.prices if reg == "prices" else self.barcodes
+        sig = (lambda r: r["price_type"]) if reg == "prices" else (lambda r: r["barcode"])
+        moved = []
+        for r in rows:
+            if keys is not None:
+                if r["id"] not in keys:
+                    continue
+            elif r["owner"] != from_owner or (from_char is not None and r["variety"] != from_char):
+                continue
+            new_var = r["variety"] if to_char is None else to_char
+            if keys is None and any(o["owner"] == to_owner and o["variety"] == new_var and sig(o) == sig(r) for o in rows if o is not r):
+                continue
+            r["owner"], r["variety"] = to_owner, new_var
+            moved.append(r["id"])
+        return moved
+
+    def set_owner(self, kind, uuid, owner):
+        self._fail("set_owner", uuid)
+        self.writes.append(("set_owner", kind, uuid, owner))
+        if kind == "variety":
+            self.nodes["variety"][uuid]["owner_uuid"] = owner
+        else:
+            self.attachments[uuid] = owner
+
+    def _post(self, rows, sign):
+        for r in rows:
+            fv = r["from_variety"]["uuid"] if r["from_variety"] else ""
+            self.stock_rows.append({"product": r["product"]["uuid"], "variety": fv, "wh": r["warehouse"]["uuid"], "qty": -sign * r["qty"]})
+            self.stock_rows.append({"product": r["to_product"]["uuid"], "variety": r["to_variety"]["uuid"], "wh": r["warehouse"]["uuid"], "qty": sign * r["qty"]})
+
+    def create_stock_document(self, doc_map, header, rows, post):
+        self._fail("create_stock_document")
+        self.writes.append(("create_stock_document", doc_map["document"], len(rows)))
+        u = f"doc-{len(self.docs) + 1}"
+        self.docs[u] = {"rows": copy.deepcopy(rows), "posted": True, "deleted": False}
+        self._post(rows, 1)
+        return {"uuid": u, "number": f"N{len(self.docs)}"}
+
+    def cancel_document(self, document, uuid):
+        self.writes.append(("cancel_document", document, uuid))
+        d = self.docs[uuid]
+        if d["posted"]:
+            self._post(d["rows"], -1)
+        d["posted"], d["deleted"] = False, True
+
+    def document_state(self, document, uuid):
+        d = self.docs.get(uuid)
+        return {"posted": bool(d and d["posted"]), "deleted": bool(d and d["deleted"])} if d else {"posted": False, "deleted": True}
 
 
 def make_catalog(read_only=False, **kw):
