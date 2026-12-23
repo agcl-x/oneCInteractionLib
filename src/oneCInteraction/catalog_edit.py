@@ -657,6 +657,62 @@ class CatalogEditManager(CatalogMergeMixin):
             return _Plan("ok", d_rowIn=d_row, l_changesIn=l_ch)
         return self._run("rename_property_value", l_itemsIn, b_dryRunIn, plan)
 
+    def refresh_variety_names(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
+        """items: [{variety_uuid, expected_name?}]. Brings a variety's name in line with its CURRENT property values without touching the values.
+        Same rule as `set_property_values`: the name is never rebuilt from a template, only the text of a value that is no longer there is replaced.
+        The name is split by ', '; a part is 'known' when it equals the text of one of the variety's values (a leading 'Property: ' is allowed).
+        Exactly one unknown part and exactly one value missing from the name -> the part is replaced by that value. Everything else is skipped with a reason:
+        nothing to do (unchanged), hand-written text (manual_name, e.g. '8OZ, дефект'), a name that would equal another variety of the product
+        (duplicate_name), forbidden groups."""
+        def plan(c_ctx, d):
+            d_v = c_ctx.variety(_s(d.get("variety_uuid")))
+            d_row = {"_tool": "refresh_variety_names", "uuid": d_v["uuid"], "name_old": d_v["name"], "name_new": d_v["name"]}
+            if not d_v["owner_is_product"]:
+                return _Plan.refuse("forbidden", "shared_owner", "Власник варіації не картка товару.", **d_row)
+            d_card = c_ctx.card_by_uuid(d_v["owner_uuid"])
+            if d_card is None or c_ctx.in_forbidden(d_card):
+                return _Plan.refuse("forbidden", "forbidden_group", "Товар лежить у забороненій групі.", **d_row)
+            if d_v["deleted"]:
+                raise ValidationError("Варіація позначена на видалення.")
+            c_c = self._check_expected(d, "expected_name", d_v["name"])
+            if c_c:
+                c_c.row = {**c_c.row, **d_row}
+                return c_c
+            d_sib = c_ctx.siblings(d_v["owner_uuid"])
+            d_me = d_sib.get(d_v["uuid"])
+            l_texts = [_vtext(p["value"]) for p in (d_me["props"] if d_me else c_ctx.props_of("variety", d_v["uuid"])) if p["value"] is not None]
+            if not l_texts:
+                return _Plan("skipped", "У варіації немає значень властивостей.", "no_values", d_row)
+            l_parts = d_v["name"].split(", ")
+            l_free = list(l_texts)
+            l_unknown = []
+            for i, s_part in enumerate(l_parts):
+                s_bare = s_part.split(": ", 1)[1] if ": " in s_part else s_part
+                s_hit = next((t for t in l_free if norm(t) in (norm(s_part), norm(s_bare))), None)
+                if s_hit is None:
+                    l_unknown.append(i)
+                else:
+                    l_free.remove(s_hit)
+            d_row.update(unknown_parts=[l_parts[i] for i in l_unknown], missing_values=list(l_free))
+            if not l_unknown and not l_free:
+                return _Plan("skipped", "Назва вже відповідає значенням.", "unchanged", d_row)
+            if len(l_unknown) != 1 or len(l_free) != 1:
+                return _Plan("skipped", "Назва містить ручний текст або не збігається з кількома значеннями: не змінюю.", "manual_name", d_row)
+            s_old_part = l_parts[l_unknown[0]]
+            s_pref = s_old_part.split(": ", 1)[0] + ": " if ": " in s_old_part else ""
+            l_parts[l_unknown[0]] = s_pref + l_free[0]
+            s_new = ", ".join(l_parts)
+            for u, o in d_sib.items():
+                if u != d_v["uuid"] and norm(o["name"]) == norm(s_new):
+                    d_row["name_proposed"] = s_new
+                    return _Plan("skipped", f"У товару вже є варіація з назвою '{o['name']}' (UUID {o['uuid']}): не змінюю.", "duplicate_name", d_row)
+            d_row["name_new"] = s_new
+            if b_dryRunIn and d_me is not None:
+                d_me["name"] = s_new
+            return _Plan("ok", d_rowIn=d_row, l_changesIn=[{"kind": "attr", "type": "variety", "uuid": d_v["uuid"], "field": "name", "old": d_v["name"], "new": s_new,
+                                                            "code": d_v["code"], "name": d_v["name"]}])
+        return self._run("refresh_variety_names", l_itemsIn, b_dryRunIn, plan)
+
     def _plan_variety_renames(self, c_ctxIn: _Ctx, d_valueIn: dict, s_oldIn: str, s_newIn: str, d_rowIn: dict) -> list:
         """Name changes for the varieties that carry the value: only the value's own text is replaced inside the name. Skipped (and
         listed in the row): varieties of the forbidden groups, deleted or shared ones, hand-written names without the old text, and names

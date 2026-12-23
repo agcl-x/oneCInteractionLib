@@ -582,3 +582,37 @@ def test_set_property_values_on_variety_replaces_only_the_old_text_in_the_name()
     gw.nodes["variety"]["var-3"]["name"] = "вручну"
     r = conn.catalog.set_property_values([{"object_type": "variety", "object_id": "var-3", "property_code": "000000004", "value_code": "000000066"}], b_dryRunIn=False)
     assert r["results"][0]["status"] == "changed" and "name_note" in r["results"][0] and gw.nodes["variety"]["var-3"]["name"] == "вручну"
+
+
+# ---------- refresh_variety_names ----------
+def _refresh(conn, uuids, dry=True, **kw):
+    return conn.catalog.refresh_variety_names([{"variety_uuid": u, **kw} for u in uuids], b_dryRunIn=dry)
+
+
+def test_refresh_variety_names_replaces_the_one_stale_part_and_undo_restores():
+    conn, gw = make_catalog()
+    gw.reg[("var-3", "pr-color")] = gw._desc("vblue")
+    gw.nodes["variety"]["var-3"]["name"] = "Синій, L"                  # 'L' is stale: current size value is 'M'
+    r = _refresh(conn, ["var-3"])
+    x = r["results"][0]
+    assert x["status"] == "would_change" and x["name_old"] == "Синій, L" and x["name_new"] == "Синій, M" and gw.writes == []
+    r = _refresh(conn, ["var-3"], dry=False)
+    assert gw.nodes["variety"]["var-3"]["name"] == "Синій, M" and gw.reg[("var-3", "pr-size")]["uuid"] == "v066"
+    conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert gw.nodes["variety"]["var-3"]["name"] == "Синій, L"
+
+
+def test_refresh_variety_names_skips_with_reasons():
+    conn, gw = make_catalog()
+    gw.nodes["variety"]["var-1"]["name"] = "8OZ, дефект"                 # hand-written
+    gw.nodes["variety"]["var-5"]["name"] = "Розмір: L"                    # would become 'Розмір: M' = var-4's name
+    r = _refresh(conn, ["var-1", "var-2", "var-5", "var-forb"])
+    codes = [x.get("reason_code") for x in r["results"]]
+    assert codes == ["manual_name", "unchanged", "duplicate_name", "forbidden_group"]
+    assert all(x["name_new"] == x["name_old"] for x in r["results"])
+    assert gw.writes == []
+
+
+def test_refresh_variety_names_expected_name_conflict():
+    conn, gw = make_catalog()
+    assert _refresh(conn, ["var-1"], expected_name="інша")["results"][0]["status"] == "conflict"
