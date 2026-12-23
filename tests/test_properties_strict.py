@@ -179,7 +179,7 @@ class CreateAndVarietyTestCase(unittest.TestCase):
         c = make_world(extra, read_only=False)
         c.nomenclature._product_ref = lambda s: Prod()
         r = c.nomenclature.add_variety("A", [Characteristic("Розмір", "42"), Characteristic("колір", "чорний")], {"Розничная": 5})
-        self.assertEqual((r.s_uuid, r.s_code), ("u7", "7"))
+        self.assertEqual((r.s_uuid, r.s_code), ("u7", "u7"))
         self.assertIn("наявну", r.l_warnings[-2])
         c.c_v8.Catalogs.ХарактеристикиНоменклатуры.CreateItem.assert_not_called()
         c.c_v8.Documents.УстановкаЦенНоменклатуры.CreateDocument.assert_not_called()
@@ -200,7 +200,7 @@ class CreateAndVarietyTestCase(unittest.TestCase):
         c = make_world(extra)
         c.nomenclature._product_ref = lambda s: Prod()
         self.assertEqual(c.characteristics.list_for_product("A"),
-                         [{"code": "7", "name": "n", "uuid": "u7", "properties": [{"name": "Колір", "value": "Чорний"}]}])
+                         [{"code": "u7", "name": "n", "uuid": "u7", "properties": [{"name": "Колір", "value": "Чорний"}]}])
 
 
 if __name__ == "__main__":

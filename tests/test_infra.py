@@ -167,3 +167,17 @@ def test_query_column_named_like_a_selection_method_is_read_by_index():
     q = type("Q", (), {"Text": "", "SetParameter": lambda s, k, v: None, "Execute": lambda s: Res()})()
     c.c_v8.NewObject = lambda name, *a: q
     assert c.query_rows("SELECT 1") == [{"Количество": 5.0, "Name": "Товар"}]
+
+
+def test_no_query_reads_a_code_of_the_characteristics_catalog():
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parent.parent / "src" / "oneCInteraction"
+    bad = []
+    for f in root.glob("*.py"):
+        t = f.read_text(encoding="utf8")
+        for m in re.finditer(r"ХарактеристикиНоменклатуры[^\"]*", t):
+            seg = t[max(0, m.start() - 160): m.end() + 160]
+            if re.search(r"\bХ\.Код\b|SELECT\s+TOP\s+1\s+Код\b|Chars\.Код\b", seg):
+                bad.append(f.name)
+    assert not bad, bad
