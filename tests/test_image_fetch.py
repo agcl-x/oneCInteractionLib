@@ -1,0 +1,138 @@
+import io
+
+import pytest
+
+from oneCInteraction import ValidationError, image_fetch
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+
+
+class Resp:
+    def __init__(self, status=200, body=PNG, headers=None):
+        self.status, self._body, self._h = status, io.BytesIO(body), {"Content-Type": "image/png", **(headers or {})}
+
+    def getheader(self, k, d=None):
+        return self._h.get(k, d)
+
+    def read(self, n=-1):
+        return self._body.read(n)
+
+
+class Conn:
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def net(monkeypatch):
+    """resolve() -> public ip unless the host says otherwise; _open() serves the queued responses and records (host, ip)."""
+    st = {"ips": {}, "queue": [], "calls": []}
+    monkeypatch.setattr(image_fetch, "_resolve", lambda h, p: st["ips"].get(h, ["93.184.216.34"]))
+
+    def fake_open(parts, ip, timeout):
+        st["calls"].append((parts.hostname, ip, parts.path))
+        return Conn(), st["queue"].pop(0)
+    monkeypatch.setattr(image_fetch, "_open", fake_open)
+    return st
+
+
+HOSTS = ("shop.example.com",)
+
+
+def test_downloads_allowed_image_and_reports_type_hash_name(net):
+    net["queue"].append(Resp())
+    r = image_fetch.fetch_image("https://shop.example.com/img/My%20photo.png?x=1", HOSTS)
+    assert r.content_type == "image/png" and r.extension == ".png" and r.data == PNG and len(r.sha256) == 64 and r.file_name == "My photo.png"
+    assert net["calls"] == [("shop.example.com", "93.184.216.34", "/img/My%20photo.png")]     # connected to the checked address
+
+
+def test_subdomain_of_allowed_host_ok_lookalike_refused(net):
+    net["queue"].append(Resp())
+    image_fetch.fetch_image("https://cdn.shop.example.com/a.png", HOSTS)
+    for bad in ("https://evilshop.example.com/a.png", "https://shop.example.com.evil.io/a.png", "https://example.com/a.png"):
+        with pytest.raises(ValidationError, match="не входить"):
+            image_fetch.fetch_image(bad, HOSTS)
+
+
+def test_empty_allow_list_refuses_everything(net):
+    with pytest.raises(ValidationError, match="порожній"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", ())
+    assert net["calls"] == []
+
+
+@pytest.mark.parametrize("url,msg", [("http://shop.example.com/a.png", "https"), ("ftp://shop.example.com/a.png", "https"), ("", "Порожнє"),
+                                     ("https://u:p@shop.example.com/a.png", "логіном"), ("https://shop.example.com:8443/a.png", "порти")])
+def test_bad_urls(net, url, msg):
+    with pytest.raises(ValidationError, match=msg):
+        image_fetch.fetch_image(url, HOSTS)
+
+
+def test_http_only_when_enabled(net):
+    net["queue"].append(Resp())
+    assert image_fetch.fetch_image("http://shop.example.com/a.png", HOSTS, b_allowHttpIn=True).extension == ".png"
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "::1", "::ffff:127.0.0.1"])
+def test_private_addresses_refused_even_for_allowed_host(net, ip):
+    net["ips"]["shop.example.com"] = ["93.184.216.34", ip]          # one bad address is enough
+    with pytest.raises(ValidationError, match="непублічну"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", HOSTS)
+    assert net["calls"] == []
+
+
+def test_ip_literal_host_must_be_listed_and_public(net):
+    with pytest.raises(ValidationError):
+        image_fetch.fetch_image("https://127.0.0.1/a.png", ("127.0.0.1",))
+
+
+def test_redirect_is_followed_but_rechecked(net):
+    net["queue"] += [Resp(302, b"", {"Location": "/real.png"}), Resp()]
+    assert image_fetch.fetch_image("https://shop.example.com/a", HOSTS).url == "https://shop.example.com/real.png"
+    net["queue"] += [Resp(302, b"", {"Location": "https://evil.io/x.png"})]
+    with pytest.raises(ValidationError, match="evil.io"):
+        image_fetch.fetch_image("https://shop.example.com/a", HOSTS)
+    net["ips"]["cdn.shop.example.com"] = ["10.1.1.1"]
+    net["queue"] += [Resp(301, b"", {"Location": "https://cdn.shop.example.com/x.png"})]
+    with pytest.raises(ValidationError, match="непублічну"):
+        image_fetch.fetch_image("https://shop.example.com/a", HOSTS)
+
+
+def test_redirect_loop_is_cut(net):
+    net["queue"] += [Resp(302, b"", {"Location": "/a"}) for _ in range(5)]
+    with pytest.raises(ValidationError, match="переспрямувань"):
+        image_fetch.fetch_image("https://shop.example.com/a", HOSTS)
+
+
+def test_size_limit_by_header_and_by_body(net):
+    net["queue"].append(Resp(headers={"Content-Length": "5000"}))
+    with pytest.raises(ValidationError, match="завеликий"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", HOSTS, n_maxBytesIn=1000)
+    net["queue"].append(Resp(body=PNG + b"\x00" * 2000))              # no Content-Length: counted while reading
+    with pytest.raises(ValidationError, match="завеликий"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", HOSTS, n_maxBytesIn=1000)
+
+
+def test_content_type_and_magic_bytes(net):
+    net["queue"].append(Resp(headers={"Content-Type": "text/html"}))
+    with pytest.raises(ValidationError, match="Content-Type"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", HOSTS)
+    net["queue"].append(Resp(body=b"<html>not an image</html>"))        # image header, html body
+    with pytest.raises(ValidationError, match="не схожий"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", HOSTS)
+    net["queue"].append(Resp(body=JPG, headers={"Content-Type": "application/octet-stream"}))
+    assert image_fetch.fetch_image("https://shop.example.com/a", HOSTS).content_type == "image/jpeg"     # the bytes decide
+    net["queue"].append(Resp(body=b"<svg/>", headers={"Content-Type": "image/svg+xml"}))
+    with pytest.raises(ValidationError, match="Content-Type"):
+        image_fetch.fetch_image("https://shop.example.com/a.svg", HOSTS)
+
+
+def test_http_errors(net):
+    net["queue"].append(Resp(404, b""))
+    with pytest.raises(ValidationError, match="404"):
+        image_fetch.fetch_image("https://shop.example.com/a.png", HOSTS)
+
+
+def test_normalize_hosts():
+    assert image_fetch.normalize_hosts("A.com, *.b.com ;.c.com.") == ("a.com", "b.com", "c.com")
+    assert image_fetch.normalize_hosts(None) == ()
