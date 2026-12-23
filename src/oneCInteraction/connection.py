@@ -179,6 +179,7 @@ class Connection:
         self.catalog_forbidden_codes = ("00000004525", "00000004661")
         self.catalog_journal_path = None
         self.catalog_time_budget = None
+        self.catalog_protected_targets = ("00000004525",)     # forbidden groups that cards may be moved INTO with allow_protected_target=true
         self.catalog_property_assignments = {}      # {'card': 'assignment name', 'variety': '...'} for create_property
         self.catalog_assignment_register = {"name": "НазначенияСвойствОбъектов", "property": "Свойство", "object": "Объект"}
         # Part 2 (merging duplicates): documents that move stock, as a mapping checked against the live metadata before use:

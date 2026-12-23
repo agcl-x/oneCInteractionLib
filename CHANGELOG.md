@@ -8,6 +8,10 @@
 New `price_type` (name, e.g. "Розничная") on `create_customer_order`, `create_invoice` and `create_realization` (without an order) overrides the contract's
 price type; an unknown name is a validation error.
 
+### Changed: `move_products` into the protected group
+`allow_protected_target: true` (per item) lets a card be moved INTO `00000004525` («- Товари -») or its subgroups (`Connection.catalog_protected_targets`);
+without the flag the target stays `forbidden`. Group `00000004661` stays closed, and cards that already lie in a protected group are never moved. Journal and undo as usual.
+
 ### Added: `refresh_variety_names`
 Brings a variety's name in line with its current values without touching the values (`items: [{variety_uuid, expected_name?}]`). Only a stale part of the name
 (split by `, `) is replaced, and only when exactly one part is unknown and exactly one value is missing. Skipped with a reason: `unchanged`, `manual_name`
