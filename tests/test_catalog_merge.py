@@ -87,15 +87,77 @@ def test_merge_products_refusals_and_move():
     assert gw.nodes["variety"]["var-3"]["owner_uuid"] == "pv2" and gw.nodes["nomenclature"]["pv2"]["deleted"] is False
 
 
-def test_move_stock_to_variety_needs_a_configured_document():
+def _mv(conn, dry=True, **kw):
+    return conn.catalog.move_stock_to_variety([{"source_code": "00000010012", "source_variety_uuid": "var-4", "target_variety_uuid": "var-1", **kw}], b_dryRunIn=dry)
+
+
+def _two_warehouses(gw):
+    gw.stock_rows += [{"product": "pv3", "variety": "var-4", "wh": "w2", "qty": 4.0}]
+
+
+def test_move_stock_default_document_is_the_decomposition_and_dry_run_shows_documents():
     conn, gw = make_catalog()
-    r = conn.catalog.move_stock_to_variety([{"source_code": "00000010002", "target_variety_uuid": "var-1"}])
-    assert r["results"][0]["reason_code"] == "document_not_configured" and r["results"][0]["stock_moved"][0]["qty"] == 7.0
-    conn.catalog_documents["stock_move"] = {"document": "X", "table": "Товары", "header": {}, "row": {}}
-    r = conn.catalog.move_stock_to_variety([{"source_code": "00000010002", "target_variety_uuid": "var-1"}], b_dryRunIn=False)
-    assert st(r) == ["changed"] and total(gw, "p2") == 0 and gw.stock_of("variety", "var-1")[0]["qty"] == 12.0
-    conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
-    assert total(gw, "p2") == 7.0 and gw.stock_of("variety", "var-1")[0]["qty"] == 5.0
+    assert conn.catalog_documents["stock_move"]["kind"] == "decompose" and conn.catalog_documents["stock_move"]["document"] == "КомплектацияНоменклатуры"
+    _two_warehouses(gw)
+    x = _mv(conn)["results"][0]
+    assert x["status"] == "would_change" and gw.writes == [] and x["documents_count"] == 2
+    d = {r["warehouse_uuid"]: r for r in x["documents"]}
+    assert d["w1"]["qty"] == 2.0 and d["w1"]["source_after"] == 0.0 and d["w1"]["target_before"] == 5.0 and d["w1"]["target_after"] == 7.0
+    assert d["w2"]["qty"] == 4.0 and d["w2"]["target_before"] == 0.0 and d["w2"]["target_after"] == 4.0
+    assert d["w1"]["comment"] == "Обʼєднання дублів: 00000010012 → 00000010010"
+
+
+def test_move_stock_one_document_per_variety_and_warehouse_and_undo():
+    conn, gw = make_catalog()
+    _two_warehouses(gw)
+    r = _mv(conn, dry=False)
+    assert st(r) == ["changed"], r
+    assert [w[:4] for w in gw.writes if w[0] == "create_decomposition"] == [("create_decomposition", "КомплектацияНоменклатуры", 2.0, "w1"), ("create_decomposition", "КомплектацияНоменклатуры", 4.0, "w2")]
+    assert total(gw, "pv3") == 0 and sum(x["qty"] for x in gw.stock_of("variety", "var-1")) == 11.0
+    u = conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert all(x["status"] == "changed" for x in u["results"]), u
+    assert total(gw, "pv3") == 6.0 and sum(x["qty"] for x in gw.stock_of("variety", "var-1")) == 5.0
+
+
+def test_move_stock_part_of_one_warehouse_and_default_comment_override():
+    conn, gw = make_catalog()
+    _two_warehouses(gw)
+    r = _mv(conn, dry=False, warehouse_uuid="w2", qty=3, comment="тест")
+    assert st(r) == ["changed"], r
+    assert total(gw, "pv3") == 3.0 and [w[6] for w in gw.writes if w[0] == "create_decomposition"] == ["тест"]
+
+
+def test_move_stock_stops_without_changes():
+    conn, gw = make_catalog()
+    _two_warehouses(gw)
+    assert _mv(conn, qty=3)["results"][0]["reason_code"] == "warehouse_required"
+    assert _mv(conn, warehouse_uuid="w1", qty=9)["results"][0]["reason_code"] == "insufficient_stock"
+    gw.blocked[("pv3", "var-4", "w1")] = {"reserve": 1.0}
+    assert _mv(conn)["results"][0]["reason_code"] == "reserved_or_ordered"
+    gw.blocked = {("pv3", "var-4", ""): {"orders": {"ЗаказыПокупателей": 2.0}}}
+    assert _mv(conn)["results"][0]["reason_code"] == "reserved_or_ordered"
+    gw.blocked = {("pv3", "var-4", ""): {"unchecked": ["ТоварыВРезервеНаСкладах"]}}
+    assert _mv(conn)["results"][0]["reason_code"] == "check_failed"
+    gw.blocked = {}
+    gw.units["pv3"] = [{"uuid": "u3", "name": "кг", "coef": 1.0, "class": "166"}]
+    assert _mv(conn)["results"][0]["reason_code"] == "unit_differs"
+    gw.units.pop("pv3")
+    gw.stock_rows.append({"product": "pv3", "variety": "var-4", "wh": "w3", "qty": -1.0})
+    assert _mv(conn)["results"][0]["reason_code"] == "negative_stock"
+    gw.stock_rows.pop()
+    r = conn.catalog.move_stock_to_variety([{"source_code": "00000019998", "target_variety_uuid": "var-1"}])
+    assert r["results"][0]["reason_code"] == "forbidden_group"
+    assert not [w for w in gw.writes if w[0] == "create_decomposition"]
+
+
+def test_move_stock_needs_the_source_variety_when_stock_is_on_several():
+    conn, gw = make_catalog()
+    gw.stock_rows.append({"product": "pv3", "variety": "var-5", "wh": "w1", "qty": 1.0})
+    r = conn.catalog.move_stock_to_variety([{"source_code": "00000010012", "target_variety_uuid": "var-1"}])
+    assert r["results"][0]["reason_code"] == "source_variety_required"
+    gw.units["p2"] = [dict(gw.units["pv"][0])]
+    ok = conn.catalog.move_stock_to_variety([{"source_code": "00000010002", "target_variety_uuid": "var-1"}], b_dryRunIn=False)
+    assert st(ok) == ["changed"] and total(gw, "p2") == 0 and sum(x["qty"] for x in gw.stock_of("variety", "var-1")) == 12.0
 
 
 def test_deletion_mark_for_cards_and_varieties_only_with_zero_stock():

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (move_stock_to_variety)
+- `move_stock_to_variety` is rewritten: items `{source_code, source_variety_uuid?, target_variety_uuid, warehouse_uuid?, qty?, comment?}`; each source variety goes to its own
+  target variety, one posted document per pair «variety + warehouse»: `КомплектацияНоменклатуры`, ВидОперации «разукомплектация» (header = source, «Комплектующие» = one
+  target row, ДоляСтоимости 1). Organisation, accounting flags and the responsible person are copied from the latest posted document of that operation.
+  Stops: negative or too small balance, reserve (ТоварыВРезервеНаСкладах), open orders, different stock units, forbidden group. After the write the balances of source and
+  target on every warehouse are compared. Undo cancels the documents. Default comment «Обʼєднання дублів: код source → код target».
+- New gateway mixin `catalog_com_stockmove` (stock_unit, blocking, create_decomposition). Not run on a real base (writes, enum lookup by presentation).
+
 ## 2.1.0 (not released yet)
 
 ### Added: `documents.create_customer_order`

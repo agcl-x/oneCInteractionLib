@@ -179,9 +179,11 @@ class CatalogMergeMixin:
 
     # ---- move_stock_to_variety -----------------------------------------------------
     def move_stock_to_variety(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
-        """items: [{source_code, target_variety_uuid, comment?}]: the whole stock of a separate card goes to a variety of another card by a posted
-        document (Connection.catalog_documents['stock_move'], which is NOT chosen yet: the 1C developer decides which document does this). The
-        dry run always shows the plan; a real run is refused until the document is configured. Undo cancels the document."""
+        """items: [{source_code, source_variety_uuid?, target_variety_uuid, warehouse_uuid?, qty?, comment?}]. Every source variety goes to its own target
+        variety, one posted document (КомплектацияНоменклатуры, «разукомплектация») per pair «variety + warehouse». Without warehouse_uuid and qty the whole
+        balance of the variety on all warehouses moves. source_variety_uuid may be left out only when the card's stock sits on one variety (or none).
+        Stops (row error): negative or too small balance, reserve, open orders, different units, forbidden group. Afterwards the balances of source and
+        target on every warehouse are compared with the expected ones. Undo cancels the documents."""
         def prepare(c_ctx, l_it):
             l_codes = sorted({_s(d.get("source_code")) for d in l_it if _s(d.get("source_code"))})
             for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
@@ -200,20 +202,77 @@ class CatalogMergeMixin:
                 raise ValidationError("Для переводу в межах одного товару є merge_varieties.")
             if d_s["deleted"] or d_v["deleted"]:
                 raise ValidationError("Обʼєкт позначений на видалення.")
-            l_stock = self.gw.stock_of("nomenclature", d_s["uuid"])
-            if not l_stock:
-                return _Plan("skipped", "У джерела немає залишку.", "unchanged", d_row)
+            s_sv, s_wh, n_qty = _s(d.get("source_variety_uuid")), _s(d.get("warehouse_uuid")), d.get("qty")
+            d_sv = None
+            if s_sv:
+                d_sv = c_ctx.variety(s_sv)
+                if d_sv["owner_uuid"] != d_s["uuid"]:
+                    raise ValidationError("source_variety_uuid не належить картці source_code.")
+                d_row["source_variety"] = _view(d_sv)
+            l_all = self.gw.stock_of("nomenclature", d_s["uuid"])
+            if not s_sv and len({r["variety_uuid"] or "" for r in l_all}) > 1:
+                return _Plan.refuse("error", "source_variety_required", "Залишок картки лежить на кількох варіаціях: вкажіть source_variety_uuid.", **d_row,
+                                    varieties=sorted({r["variety_uuid"] or "" for r in l_all}))
+            l_rows = [r for r in l_all if (r["variety_uuid"] or "") == s_sv] if s_sv else list(l_all)
+            if s_wh:
+                l_rows = [r for r in l_rows if r["warehouse_uuid"] == s_wh]
+            if n_qty is not None:
+                try:
+                    n_qty = round(float(n_qty), 6)
+                except (TypeError, ValueError):
+                    raise ValidationError("qty має бути числом.") from None
+                if n_qty <= 0:
+                    raise ValidationError("qty має бути більше нуля.")
+                if len(l_rows) != 1:
+                    return _Plan.refuse("error", "warehouse_required" if len(l_rows) > 1 else "insufficient_stock",
+                                        "Для qty потрібен рівно один склад із залишком (warehouse_uuid)." if len(l_rows) > 1 else "На цьому складі немає залишку.",
+                                        **d_row, stock=[{"warehouse": r["warehouse"], "qty": r["qty"]} for r in l_rows])
+            if not l_rows:
+                return _Plan("skipped", "У цієї варіації джерела немає залишку.", "unchanged", d_row)
+            l_neg = [r for r in l_rows if r["qty"] < 0]
+            if l_neg:
+                return _Plan.refuse("error", "negative_stock", "Мінусовий залишок джерела: спершу виправте облік.", **d_row,
+                                    stock=[{"warehouse": r["warehouse"], "qty": r["qty"]} for r in l_neg])
+            if n_qty is not None and n_qty > l_rows[0]["qty"] + 1e-9:
+                return _Plan.refuse("error", "insufficient_stock", f"Залишок {l_rows[0]['qty']} менший за qty {n_qty}.", **d_row)
+            su, tu = self.gw.stock_unit(d_s["uuid"]), self.gw.stock_unit(d_t["uuid"])
+            if su["class"] != tu["class"] or abs(float(su["coef"] or 0) - float(tu["coef"] or 0)) > 1e-9:
+                return _Plan.refuse("error", "unit_differs", f"Одиниці зберігання різні: {su['name']} і {tu['name']}.", **d_row)
             l_tgt = self.gw.stock_of("variety", d_v["uuid"])
-            d_row["stock_moved"] = [{"warehouse": r["warehouse"], "qty": r["qty"], "from_variety": r["variety_uuid"] or None} for r in l_stock]
+            d_tb = {r["warehouse_uuid"]: r["qty"] for r in l_tgt}
             d_row["target_stock_before"] = _total(l_tgt)
+            l_block = []
+            for r in l_rows:
+                d_b = self.gw.blocking(d_s["uuid"], r["variety_uuid"] or "", r["warehouse_uuid"])
+                if d_b["unchecked"]:
+                    return _Plan.refuse("error", "check_failed", f"Не вдалося перевірити резерви й замовлення ({', '.join(d_b['unchecked'])}): нічого не змінено.", **d_row)
+                if d_b["reserve"] or d_b["orders"]:
+                    l_block.append({"warehouse": r["warehouse"], "reserve": d_b["reserve"], "open_orders": d_b["orders"]})
+            if l_block:
+                return _Plan.refuse("error", "reserved_or_ordered", "Товар у резерві або у відкритих замовленнях.", **d_row, blocking=l_block)
             if not self.conn.catalog_documents.get("stock_move"):
-                return _Plan.refuse("error", "document_not_configured", "Документ переведення залишку не налаштовано: його має визначити програміст 1С "
-                                    "(Connection.catalog_documents['stock_move']). Показано лише план.", **d_row)
-            l_rows = []
-            for r in l_stock:
-                l_rows += self._doc_rows([r], d_s["uuid"], r["variety_uuid"], d_v["uuid"], d_t["uuid"])
-            l_ch = [self._plan_doc_change("stock_move", l_rows, _s(d.get("comment")) or f"Залишок {d_s['code']} → варіація {d_v['code']}"),
-                    self._check([{"kind": "nomenclature", "uuid": d_s["uuid"], "qty": 0.0}, {"kind": "variety", "uuid": d_v["uuid"], "qty": round(_total(l_tgt) + _total(l_stock), 6)}])]
+                return _Plan.refuse("error", "document_not_configured", "Документ переведення залишку не налаштовано (Connection.catalog_documents['stock_move']).", **d_row)
+            s_comment0 = _s(d.get("comment")) or f"Обʼєднання дублів: {d_s['code']} → {d_t['code']}"
+            l_ch, l_docs, d_exp, d_tgt_add = [], [], {}, {}
+            for r in l_rows:
+                n_q = n_qty if n_qty is not None else r["qty"]
+                s_fv = r["variety_uuid"] or ""
+                l_ch.append({"kind": "doc", "type": "stock_move", "field": "document", "old": None,
+                             "new": {"rows": self._doc_rows([{**r, "qty": n_q}], d_s["uuid"], s_fv, d_v["uuid"], d_t["uuid"]), "comment": s_comment0, "qty": n_q,
+                                     "warehouse_uuid": r["warehouse_uuid"], "source": {"product": d_s["uuid"], "variety": s_fv, "unit": su["uuid"], "coef": su["coef"]},
+                                     "target": {"product": d_t["uuid"], "variety": d_v["uuid"], "unit": tu["uuid"], "coef": tu["coef"]}}})
+                d_exp[(s_fv, r["warehouse_uuid"])] = round(r["qty"] - n_q, 6)
+                d_tgt_add[r["warehouse_uuid"]] = round(d_tgt_add.get(r["warehouse_uuid"], 0.0) + n_q, 6)
+                l_docs.append({"source_variety": d_sv["name"] if d_sv else (s_fv or None), "source_variety_uuid": s_fv or None, "target_variety": d_v["name"],
+                               "warehouse": r["warehouse"], "warehouse_uuid": r["warehouse_uuid"], "qty": n_q, "comment": s_comment0,
+                               "source_before": r["qty"], "source_after": round(r["qty"] - n_q, 6),
+                               "target_before": d_tb.get(r["warehouse_uuid"], 0.0), "target_after": None})
+            for x in l_docs:
+                x["target_after"] = round(x["target_before"] + d_tgt_add[x["warehouse_uuid"]], 6)
+            d_row.update(documents=l_docs, documents_count=len(l_docs), stock_moved=[{"warehouse": x["warehouse"], "qty": x["qty"], "from_variety": x["source_variety_uuid"]} for x in l_docs])
+            l_chk = [{"kind": "pv_wh", "product": d_s["uuid"], "variety": s_fv, "warehouse": w, "qty": q} for (s_fv, w), q in d_exp.items()]
+            l_chk += [{"kind": "pv_wh", "product": d_t["uuid"], "variety": d_v["uuid"], "warehouse": w, "qty": round(d_tb.get(w, 0.0) + q, 6)} for w, q in d_tgt_add.items()]
+            l_ch.append(self._check(l_chk))
             return _Plan("ok", d_rowIn=d_row, l_changesIn=l_ch)
         return self._run("move_stock_to_variety", l_itemsIn, b_dryRunIn, plan, prepare)
 
@@ -222,6 +281,8 @@ class CatalogMergeMixin:
         k, gw = d_chIn["kind"], self.gw
         if k == "doc":
             d_map = self._doc_map(d_chIn["type"])
+            if d_map.get("kind") == "decompose":
+                return {**gw.create_decomposition(d_map, d_chIn["new"]), "map": d_chIn["type"]}
             d_res = gw.create_stock_document(d_map, {"comment": d_chIn["new"].get("comment", "")}, d_chIn["new"]["rows"], True)
             return {**d_res, "map": d_chIn["type"]}
         if k == "regmove":
@@ -229,6 +290,11 @@ class CatalogMergeMixin:
             return {"keys": gw.move_records(d_chIn["type"], d["from_owner"], d["from_char"], d["to_owner"], d["to_char"])}
         if k == "check":
             for e in d_chIn["new"]:
+                if e["kind"] == "pv_wh":
+                    n = round(sum(r["qty"] for r in gw.stock_of("nomenclature", e["product"]) if (r["variety_uuid"] or "") == e["variety"] and r["warehouse_uuid"] == e["warehouse"]), 6)
+                    if abs(n - e["qty"]) > 1e-6:
+                        raise OneCError(f"Перевірка залишку не пройшла (склад {e['warehouse']}): очікувалось {e['qty']}, у базі {n}. Рядок відкочено.")
+                    continue
                 n = _total(gw.stock_of(e["kind"], e["uuid"]))
                 if abs(n - e["qty"]) > 1e-6:
                     raise OneCError(f"Перевірка залишку не пройшла: очікувалось {e['qty']}, у базі {n}. Рядок відкочено.")
