@@ -4,7 +4,7 @@ Nodes are plain dicts (JSON-friendly). Kinds: 'nomenclature' (cards and groups),
 'value' (Справочник.ЗначенияСвойствОбъектов, owner = property), 'property' (ПВХ.СвойстваОбъектов).
 Metadata names come from the 1Cv8.cf dump of УТ для України 2.3 (УТ 10.3); the register НазначенияСвойствОбъектов
 is NOT in that dump, so its fields are probed at run time (see `assignment_schema`)."""
-from ._com import uuid_of
+from ._com import has_member, type_of, uuid_of
 from .errors import NotFoundError, OneCError, ValidationError
 from .log import log_sys
 from .catalog_com_docs import DocGatewayMixin
@@ -346,9 +346,21 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
         c_val = self.ref("image", s_imageUuidIn).Хранилище.Get()
         if c_val is None:
             return "empty", ""
-        s_raw = str(self.c_v8.String(self.c_v8.TypeOf(c_val)))
-        s_low = s_raw.lower()
-        return ("picture" if ("картин" in s_low or "picture" in s_low) else "binary" if ("двоич" in s_low or "binary" in s_low) else "unknown"), s_raw
+        try:        # by the type name, when the connector exposes the type functions
+            s_raw = str(self.c_v8.String(type_of(self.c_v8, c_val)))
+            s_low = s_raw.lower()
+            if "картин" in s_low or "picture" in s_low:
+                return "picture", s_raw
+            if "двоич" in s_low or "binary" in s_low:
+                return "binary", s_raw
+        except Exception as e:  # noqa: BLE001
+            log_sys(f"Type of the stored value is not readable by name ({e}); probing its members", 2)
+        # otherwise by what the object can do: Картинка has format/size in pixels/GetBinaryData, ДвоичныеДанные only Размер
+        l_pic = has_member(c_val, "GetBinaryData", "ПолучитьДвоичныеДанные", "Format", "Формат", "Width", "Ширина", "Height", "Высота")
+        if l_pic:
+            return "picture", "members: " + ", ".join(l_pic)
+        l_bin = has_member(c_val, "Size", "Размер")
+        return ("binary", "members: " + ", ".join(l_bin)) if l_bin else ("unknown", "")
 
     def convert_image_storage(self, s_imageUuidIn: str, s_toIn: str) -> None:
         """Rewrites the storage item's content as 'picture' or 'binary' (same bytes, other 1C type)."""

@@ -1,7 +1,7 @@
 import re
 from datetime import datetime
 
-from ._com import clamp_limit, com_date
+from ._com import clamp_limit, com_date, type_of
 from ._normalize import closest, norm
 from .errors import NotFoundError, ValidationError
 from .log import log_sys
@@ -250,7 +250,7 @@ class PropertiesManager:
             c_td, c_v8 = c_propRefIn.ТипЗначения, self.c_v8
             for s_kind, c_sample in (("catalog", c_v8.Catalogs.ЗначенияСвойствОбъектов.EmptyRef()), ("boolean", True), ("number", 0),
                                      ("string", ""), ("date", com_date(datetime(2000, 1, 1)))):
-                if c_td.ContainsType(c_v8.TypeOf(c_sample)):
+                if c_td.ContainsType(type_of(c_v8, c_sample)):
                     return s_kind
         except Exception as e:
             log_sys(f"Cannot read ТипЗначения of property, assuming catalog: {e}", 1)

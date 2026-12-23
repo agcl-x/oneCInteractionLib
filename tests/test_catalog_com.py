@@ -147,3 +147,78 @@ def test_document_rows_probes_the_sections_and_maps_the_rows():
     assert l_docs[0]["lines"][0] == {"line": 11, "variety_uuid": "v1", "variety_name": "36", "unit_uuid": "u1", "unit_name": "Пара", "unit_coef": 1,
                                      "unit_class": "c1", "qty": 2, "sum": 148}
     assert any(s["doc"] == "УстановкаЦенНоменклатуры" and s["readonly"] for s in gw.doc_sections())
+
+
+# ---------- what the storage holds: the COM connector has no TypeOf, so the type is found another way ----------
+class _Strict:
+    """COM object that exposes only the listed members (like a real dispatch object: unknown names raise)."""
+
+    def __init__(self, *l_names):
+        self._names = set(l_names)
+
+    def __getattr__(self, s_name):
+        if s_name in self._names:
+            return lambda *a: None
+        raise AttributeError(s_name)
+
+
+class _NoTypeV8:
+    """c_v8 without TypeOf / ТипЗнч, as the real connector."""
+
+    def __init__(self, c_valIn):
+        self.val = c_valIn
+
+    def String(self, x):
+        return str(x)
+
+
+def _storage_gateway(c_valIn):
+    conn, gw, v8 = gateway()
+    ref = MagicMock()
+    ref.IsEmpty = lambda: False
+    ref.Хранилище.Get.return_value = c_valIn
+    v8.Catalogs.ХранилищеДополнительнойИнформации.GetRef.return_value = ref
+    conn.c_v8 = _Wrapped(v8, c_valIn)
+    return gw
+
+
+class _Wrapped:
+    """The prepared fake v8 for everything except the type functions, which do not exist."""
+
+    def __init__(self, c_v8In, c_valIn):
+        self._v8, self.val = c_v8In, c_valIn
+
+    def __getattr__(self, s_name):
+        if s_name in ("TypeOf", "ТипЗнч"):
+            raise AttributeError(s_name)
+        return getattr(self._v8, s_name)
+
+
+def test_image_storage_type_without_typeof_uses_members():
+    for members, expect in ((("Write", "Size"), "binary"), (("Write", "Format", "Width"), "picture"), (("Write", "GetBinaryData"), "picture"), (("Write",), "unknown")):
+        assert _storage_gateway(_Strict(*members)).image_storage_type("u")[0] == expect
+    assert _storage_gateway(None).image_storage_type("u") == ("empty", "")
+
+
+def test_image_storage_type_uses_type_name_when_available():
+    conn, gw, v8 = gateway()
+    ref = MagicMock()
+    ref.IsEmpty = lambda: False
+    ref.Хранилище.Get.return_value = object()
+    v8.Catalogs.ХранилищеДополнительнойИнформации.GetRef.return_value = ref
+    v8.TypeOf = lambda x: "type"
+    v8.String = MagicMock(side_effect=lambda t: "Двоичные данные")
+    assert gw.image_storage_type("u")[0] == "binary"
+    v8.String = MagicMock(side_effect=lambda t: "Картинка")
+    assert gw.image_storage_type("u")[0] == "picture"
+
+
+def test_type_of_tries_the_russian_name():
+    from oneCInteraction._com import type_of
+
+    class V8:
+        def ТипЗнч(self, x):
+            return "T:" + str(x)
+    assert type_of(V8(), 5) == "T:5"
+    with pytest.raises(AttributeError):
+        type_of(_Strict(), 5)
