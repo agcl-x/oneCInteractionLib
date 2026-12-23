@@ -26,6 +26,8 @@ _REG_VALUES = "РегистрСведений.ЗначенияСвойствОб
 def to_node(s_kindIn: str, r: dict) -> dict:
     d = {"uuid": r.get("uuidRef", ""), "code": str(r.get("Code", "") or "").strip(), "name": str(r.get("Name", "") or ""),
          "deleted": bool(r.get("Deleted"))}
+    if s_kindIn == "variety" and not d["code"]:
+        d["code"] = d["uuid"]               # varieties have no code in 1C: the UUID stands in for it in answers
     if s_kindIn == "nomenclature":
         d.update(parent_uuid=r.get("parentRef", "") or "", is_group=bool(r.get("IsGroup")))
     elif s_kindIn == "variety":
@@ -81,7 +83,8 @@ class ComGateway(MergeGatewayMixin):
         return self._refs[s_key]
 
     def _cols(self, s_kindIn: str) -> str:
-        return f"Ссылка AS uuidRef, Код AS Code, Наименование AS Name, ПометкаУдаления AS Deleted, {_KINDS[s_kindIn][3]}"
+        s_code = '"" AS Code' if s_kindIn == "variety" else "Код AS Code"      # ХарактеристикиНоменклатуры has no code: varieties go by UUID
+        return f"Ссылка AS uuidRef, {s_code}, Наименование AS Name, ПометкаУдаления AS Deleted, {_KINDS[s_kindIn][3]}"
 
     # ---- reading nodes -------------------------------------------------
     def nodes_by_uuid(self, s_kindIn: str, l_uuidsIn: list) -> dict:
@@ -127,7 +130,7 @@ class ComGateway(MergeGatewayMixin):
     def varieties_with_props(self, s_ownerUuidIn: str) -> list:
         """Living varieties of a product with their property values: [{node..., 'props': [{prop_uuid, prop_name, value}]}]."""
         l_rows = self._q(
-            "SELECT Х.Ссылка AS uuidRef, Х.Код AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
+            "SELECT Х.Ссылка AS uuidRef, "" AS Code, Х.Наименование AS Name, Х.ПометкаУдаления AS Deleted, Х.Владелец AS ownerRef, "
             "ИСТИНА AS OwnerIsProduct, З.Свойство AS propRef, З.Свойство.Наименование AS PropName, З.Значение AS Val, "
             "PRESENTATION(З.Значение) AS ValText, "
             "ВЫБОР КОГДА З.Значение ССЫЛКА Справочник.ЗначенияСвойствОбъектов ТОГДА З.Значение ИНАЧЕ NULL КОНЕЦ AS valRef, "
@@ -228,18 +231,23 @@ class ComGateway(MergeGatewayMixin):
         c_valueIn: {'uuid': value item} | bool | number | str | None."""
         c_obj, c_prop = self.ref(s_objKindIn, s_objUuidIn), self.ref("property", s_propUuidIn)
         c_set = self.c_v8.InformationRegisters.ЗначенияСвойствОбъектов.CreateRecordSet()
-        c_set.Filter.Объект.Set(c_obj)
-        c_set.Filter.Свойство.Set(c_prop)
+        c_set.Filter.Объект.Set(c_obj)          # the whole set of the object: a filter on Свойство makes 1C refuse the record
         c_set.Read()
+        s_prop = uuid_of(self.c_v8, c_prop)
+        c_rec = None
+        for i in range(c_set.Count()):
+            c_row = c_set.Get(i)
+            if uuid_of(self.c_v8, c_row.Свойство) == s_prop:
+                c_rec = c_row
+                break
         if c_valueIn is None:
-            c_set.Clear()
+            if c_rec is not None:
+                c_set.Delete(c_rec)
         else:
             c_val = self.ref("value", c_valueIn["uuid"]) if isinstance(c_valueIn, dict) else c_valueIn
-            if c_set.Count() == 0:
+            if c_rec is None:
                 c_rec = c_set.Add()
                 c_rec.Объект, c_rec.Свойство = c_obj, c_prop
-            else:
-                c_rec = c_set.Get(0)
             c_rec.Значение = c_val
         try:
             c_set.Write(True)

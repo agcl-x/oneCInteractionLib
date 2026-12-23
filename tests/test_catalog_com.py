@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 """ComGateway against the fake COM object: checks the calls it makes (no 1C database is available to the tests)."""
 from unittest.mock import MagicMock
 
@@ -60,21 +61,53 @@ def test_set_attr_write_failure_becomes_onec_error():
         gw.set_attr("nomenclature", "u1", "name", "x")
 
 
-def test_set_object_value_replaces_clears_and_adds():
+class _Rec:
+    def __init__(self, obj=None, prop=None, val=None):
+        self.Объект, self.Свойство, self.Значение = obj, prop, val
+
+
+class _Set:
+    """RecordSet stand-in that refuses a filter on Свойство like the real 1C did."""
+    def __init__(self, rows):
+        self.rows, self.written, self.filter = rows, None, []
+        outer = self
+
+        class _F:
+            def __getattr__(self, name):
+                if name != "Объект":
+                    raise AssertionError(f"filter on {name}")
+                return SimpleNamespace(Set=lambda v: outer.filter.append(v))
+        self.Filter = _F()
+
+    def Read(self): pass
+    def Count(self): return len(self.rows)
+    def Get(self, i): return self.rows[i]
+    def Add(self): self.rows.append(_Rec()); return self.rows[-1]
+    def Delete(self, r): self.rows.remove(r)
+    def Write(self, replace): self.written = (replace, list(self.rows))
+
+
+def test_set_object_value_filters_by_object_only_and_rewrites_the_set(monkeypatch):
     conn, gw, v8 = gateway()
-    rs = v8.InformationRegisters.ЗначенияСвойствОбъектов.CreateRecordSet.return_value
-    rs.Count.return_value = 1
-    rec = rs.Get.return_value
-    gw.set_object_value("nomenclature", "u-n", "u-p", {"uuid": "u-v"})
-    rs.Filter.Объект.Set.assert_called_once()
-    rs.Filter.Свойство.Set.assert_called_once()
-    assert rec.Значение is v8.Catalogs.ЗначенияСвойствОбъектов.GetRef.return_value
-    rs.Write.assert_called_with(True)
-    gw.set_object_value("nomenclature", "u-n", "u-p", None)
-    rs.Clear.assert_called_once()
-    rs.Count.return_value = 0
+    monkeypatch.setattr("oneCInteraction.catalog_com.uuid_of", lambda c, r: getattr(r, "uid", "?"))
+    monkeypatch.setattr(gw, "ref", lambda kind, u: SimpleNamespace(uid=u))
+    other, mine = _Rec("o", SimpleNamespace(uid="u-other"), "keep"), _Rec("o", SimpleNamespace(uid="u-p"), "old")
+    rs = _Set([other, mine])
+    v8.InformationRegisters.ЗначенияСвойствОбъектов.CreateRecordSet.return_value = rs
     gw.set_object_value("nomenclature", "u-n", "u-p", 5)
-    assert rs.Add.return_value.Значение == 5
+    assert mine.Значение == 5 and other.Значение == "keep" and rs.written[0] is True and rs.written[1] == [other, mine]
+    gw.set_object_value("nomenclature", "u-n", "u-p", None)
+    assert rs.written[1] == [other]
+    gw.set_object_value("nomenclature", "u-n", "u-p", "new")
+    assert rs.written[1][-1].Значение == "new" and rs.written[1][-1].Свойство.uid == "u-p" and len(rs.written[1]) == 2
+
+
+def test_variety_queries_do_not_use_a_code_field():
+    conn, gw, v8 = gateway()
+    assert "Код" not in gw._cols("variety").replace("Код AS", "X") and '"" AS Code' in gw._cols("variety")
+    assert "Код AS Code" in gw._cols("nomenclature")
+    from oneCInteraction.catalog_com import to_node
+    assert to_node("variety", {"uuidRef": "u1", "Code": ""})["code"] == "u1"
 
 
 def test_assignment_schema_reports_real_fields_when_names_differ():
