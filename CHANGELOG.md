@@ -8,6 +8,10 @@
   target on every warehouse are compared. Undo cancels the documents. Default comment «Обʼєднання дублів: код source → код target».
 - New gateway mixin `catalog_com_stockmove` (stock_unit, blocking, create_decomposition). Not run on a real base (writes, enum lookup by presentation).
 
+## Unreleased (fix)
+- Fix: `add_variety` / `characteristics.list_for_product` no longer read `Код` of `ХарактеристикиНоменклатуры` (the catalog has none; the UUID stands in for the code). A test scans the sources for it.
+- `replace_product_in_documents` also moves the source's barcodes to the target (varieties matched like in the documents or by `variety_map`; unmatched ones stay and are listed in `barcodes_not_moved`); undo moves them back.
+
 ## 2.1.0 (not released yet)
 
 ### Added: `documents.create_customer_order`

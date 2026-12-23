@@ -321,10 +321,10 @@ class NomenclatureWriteMixin:
                             if {(norm(q["name"]), norm(q["value"])) for q in d["properties"]} == s_key), None)
             if d_exist is None:
                 l_dup = self.c_connection.query_rows(
-                    "SELECT TOP 1 Код AS Code, Ссылка AS uuidRef FROM Справочник.ХарактеристикиНоменклатуры WHERE Владелец = &O AND Наименование = &N AND ПометкаУдаления = ЛОЖЬ",
+                    "SELECT TOP 1 NULL AS Code, Ссылка AS uuidRef FROM Справочник.ХарактеристикиНоменклатуры WHERE Владелец = &O AND Наименование = &N AND ПометкаУдаления = ЛОЖЬ",
                     {"O": c_prod, "N": s_name}, 1)
                 if l_dup:
-                    d_exist = {"code": l_dup[0]["Code"], "uuid": l_dup[0].get("uuidRef", ""), "name": s_name}
+                    d_exist = {"code": l_dup[0].get("uuidRef", ""), "uuid": l_dup[0].get("uuidRef", ""), "name": s_name}
             if d_exist:
                 c_plan.d_resolved["existing"] = d_exist
                 if b_reuseExistingIn:
@@ -344,7 +344,8 @@ class NomenclatureWriteMixin:
             c_char = self.c_v8.Catalogs.ХарактеристикиНоменклатуры.CreateItem()
             c_char.Владелец, c_char.Наименование = c_prod, s_name
             self.c_connection.com_write(c_char, f"характеристику '{s_name}'")
-            c_plan.s_uuid, c_plan.s_code = uuid_of(self.c_v8, c_char.Ссылка), str(self.c_v8.String(c_char.Код))
+            c_plan.s_uuid = uuid_of(self.c_v8, c_char.Ссылка)
+            c_plan.s_code = c_plan.s_uuid  # varieties have no code in 1C: the UUID stands in for it
             c_res = self.c_connection.properties.write_batch(c_char.Ссылка, l_props, b_createMissingIn=b_createMissingValuesIn)
             if isinstance(c_res, structures.WriteResult) and c_res.d_fields.get("created"):
                 c_plan.d_fields["created"] = c_res.d_fields["created"]

@@ -86,6 +86,9 @@ class CatalogReplaceMixin:
                                          "becomes": {"product": d_t["code"], "variety": self._vname(d_t, d_vmap.get(ln["variety_uuid"], "")) if ln["variety_uuid"] else "",
                                                      "unit": next((b["name"] for b in l_tu if b["uuid"] == d_umap.get(ln["unit_uuid"])), "")},
                                          "qty": ln["qty"], "sum": ln["sum"]} for ln in x["lines"]]})
+            l_bc, l_bc_left = self._barcode_moves(d, d_s, d_t, d_vmap)
+            l_ch += l_bc
+            d_row.update(barcodes_to_move=sum(c["new"]["count"] for c in l_bc), barcodes_not_moved=l_bc_left)
             d_sb, d_tb = _by_key([r for r in l_before if r["product_uuid"] == d_s["uuid"]]), _by_key([r for r in l_before if r["product_uuid"] == d_t["uuid"]])
             d_row.update(documents=l_view, documents_count=len(l_view), to_repost=[f"{v['document']} №{v['number']}" for v in l_view if v["will_repost"]],
                          stock_before={"source": [{"warehouse_uuid": k[0], "variety_uuid": k[1], "qty": q} for k, q in d_sb.items()],
@@ -95,7 +98,7 @@ class CatalogReplaceMixin:
                          prices_untouched=True)
             l_ch.append({"kind": "pair_check", "type": "replace", "field": "check", "old": None,
                          "new": {"source": d_s["uuid"], "target": d_t["uuid"], "before": l_before, "settlements": self.gw.settlements_total(),
-                                 "documents": [c["uuid"] for c in l_ch]}})
+                                 "documents": [c["uuid"] for c in l_ch if c["kind"] == "docedit"]}})
             return _Plan("ok", d_rowIn=d_row, l_changesIn=l_ch)
         return self._run("replace_product_in_documents", l_itemsIn, b_dryRunIn, plan, prepare)
 
@@ -133,6 +136,38 @@ class CatalogReplaceMixin:
         if l_nf:
             return {}, ("variety_not_found", "У цільової картки немає варіації з такими самими значеннями властивостей: вкажіть variety_map або створіть її. Нічого не створено.", {"not_found": l_nf})
         return d_out, None
+
+    def _barcode_moves(self, d_itemIn: dict, d_sIn: dict, d_tIn: dict, d_vmapIn: dict):
+        """Barcodes of the source (and of its varieties) go to the target, so the product scans on the main card.
+        Returns (regmove changes, barcodes left in place because their variety has no single counterpart in the target)."""
+        l_bc = self.gw.barcodes_of(d_sIn["uuid"])
+        if not l_bc:
+            return [], []
+        d_explicit = {_s(m.get("source_variety_uuid")): _s(m.get("target_variety_uuid")) for m in d_itemIn.get("variety_map") or []}
+        l_tv = self.gw.varieties_with_props(d_tIn["uuid"])
+        d_tv = {v["uuid"]: v for v in l_tv}
+        l_extra = sorted({b["variety_uuid"] for b in l_bc if b["variety_uuid"] and b["variety_uuid"] not in d_vmapIn})
+        d_props = self.gw.object_props("variety", l_extra) if l_extra else {}
+        d_map = dict(d_vmapIn)
+        for u in l_extra:
+            if d_explicit.get(u) in d_tv:
+                d_map[u] = d_explicit[u]
+                continue
+            s_sig = _sig([{"prop_name": p["prop_name"], "value": p["value"]} for p in d_props.get(u, [])])
+            l_m = [v["uuid"] for v in l_tv if s_sig and _sig(v["props"]) == s_sig]
+            if len(l_m) == 1:
+                d_map[u] = l_m[0]
+        d_groups, l_left = {}, []
+        for b in l_bc:
+            s_v = b["variety_uuid"] or ""
+            if s_v and s_v not in d_map:
+                l_left.append({"barcode": b["barcode"], "variety_uuid": s_v, "reason": "variety_not_in_target"})
+            else:
+                d_groups.setdefault((s_v, d_map.get(s_v, "")), []).append(b["barcode"])
+        l_ch = [{"kind": "regmove", "type": "barcodes", "field": "barcodes", "old": None,
+                 "new": {"from_owner": d_sIn["uuid"], "from_char": s_f, "to_owner": d_tIn["uuid"], "to_char": s_t, "count": len(l_codes), "barcodes": l_codes}}
+                for (s_f, s_t), l_codes in d_groups.items()]
+        return l_ch, l_left
 
     # ---- application (called from CatalogEditManager) -----------------------------------
     def _apply_replace(self, d_chIn: dict):

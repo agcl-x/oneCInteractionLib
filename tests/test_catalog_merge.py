@@ -278,3 +278,18 @@ def test_replace_refuses_a_new_negative_balance():
     gw2.edit_document = drain
     r = _repl(conn2, dry=False)
     assert st(r) == ["error"] and r["results"][0]["reason_code"] in ("negative_stock", "stock_check_failed")
+
+
+def test_replace_moves_barcodes_of_source_to_target_and_undo_returns_them():
+    conn, gw = make_catalog()
+    gw.barcodes += [{"id": "bs1", "owner": "pv2", "variety": "var-3", "barcode": "777"}, {"id": "bs2", "owner": "pv2", "variety": "", "barcode": "888"}]
+    x = _repl(conn)["results"][0]
+    assert x["barcodes_to_move"] == 2 and x["barcodes_not_moved"] == []
+    r = _repl(conn, dry=False)
+    assert st(r) == ["changed"], r
+    d = {b["id"]: b for b in gw.barcodes}
+    assert d["bs1"]["owner"] == "pv" and d["bs1"]["variety"] == "var-1" and d["bs2"]["owner"] == "pv" and d["bs2"]["variety"] == ""
+    u = conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert all(e["status"] == "changed" for e in u["results"]), u
+    d = {b["id"]: b for b in gw.barcodes}
+    assert d["bs1"]["owner"] == "pv2" and d["bs1"]["variety"] == "var-3" and d["bs2"]["owner"] == "pv2"
