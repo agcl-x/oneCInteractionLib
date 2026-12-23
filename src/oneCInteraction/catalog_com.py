@@ -285,6 +285,17 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
         return None if not l_rows else {"uuid": l_rows[0]["uuidRef"], "name": str(l_rows[0].get("Name", "") or ""), "file_name": str(l_rows[0].get("FileName", "") or ""),
                                         "owner_uuid": l_rows[0].get("ownerRef", "") or "", "deleted": bool(l_rows[0].get("Deleted"))}
 
+    def images_of(self, l_cardUuidsIn: list) -> dict:
+        """card uuid -> [{'uuid','name','file_name'}] of the living storage items owned by the cards (oldest first)."""
+        d_out = {u: [] for u in l_cardUuidsIn}
+        for i in range(0, len(l_cardUuidsIn), 200):
+            l_rows = self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, ИмяФайла AS FileName, Объект AS ownerRef "
+                             "FROM Справочник.ХранилищеДополнительнойИнформации WHERE Объект В (&O) AND ПометкаУдаления = ЛОЖЬ ORDER BY Объект, Ссылка",
+                             {"O": self._array([self.ref("nomenclature", u) for u in l_cardUuidsIn[i:i + 200]])})
+            for r in l_rows:
+                d_out.setdefault(r["ownerRef"], []).append({"uuid": r["uuidRef"], "name": str(r.get("Name", "") or ""), "file_name": str(r.get("FileName", "") or "")})
+        return d_out
+
     def main_image(self, s_cardUuidIn: str):
         """The card's main image as image_info, or None when there is none."""
         l_rows = self._q("SELECT ОсновноеИзображение AS imgRef FROM Справочник.Номенклатура WHERE Ссылка = &R", {"R": self.ref("nomenclature", s_cardUuidIn)}, 1)

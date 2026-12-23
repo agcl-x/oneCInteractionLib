@@ -65,6 +65,9 @@ New `Connection` attributes: `catalog_forbidden_codes`, `catalog_journal_path` (
 `catalog_property_assignments`, `catalog_assignment_register`; new `Connection.describe_target()` (database without credentials).
 Nothing existing changes. `assign_property_to_groups` is unverified against a real base: the register `НазначенияСвойствОбъектов` is not in the metadata dump.
 
+### Added: `set_as_main=false` in `attach_product_image`, `catalog.list_product_images`, `catalog.set_main_product_image`
+Add a secondary picture without touching the main one, list a card's pictures, choose the main one among existing pictures (journal and undo like the rest).
+
 ### Added: `catalog.attach_product_image` (stores only jpg/png/bmp: webp/gif are converted with Pillow, the rest refused)
 Attaches a picture by URL as the card's main image (batch, dry run, forbidden groups, journal and undo like the other catalog tools). The URL is fetched
 safely (`oneCInteraction.image_fetch`): allow-list of sites (`Connection.catalog_image_hosts`, empty = off), https, public addresses only, size and type limits.

@@ -651,3 +651,75 @@ def test_deleted_card_can_move_into_the_protected_group_and_keeps_its_mark():
     assert gw.nodes["nomenclature"]["p1"]["parent_uuid"] == "g-forb" and gw.nodes["nomenclature"]["p1"]["deleted"] is True
     conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
     assert gw.nodes["nomenclature"]["p1"]["parent_uuid"] == "g-sneak" and gw.nodes["nomenclature"]["p1"]["deleted"] is True
+
+
+# ---------- secondary images: set_as_main=false, list_product_images, set_main_product_image ----------
+def test_attach_without_set_as_main_adds_file_and_keeps_main(img_conn):
+    conn, gw, _ = img_conn
+    row = {"code": "00000010003", "url": "https://shop.example.com/2.png", "set_as_main": False}
+    r = conn.catalog.attach_product_image([row])
+    assert statuses(r) == ["would_change"] and r["results"][0]["set_as_main"] is False and gw.writes == []
+    r = conn.catalog.attach_product_image([row], b_dryRunIn=False)         # the card already has a main image: no skip, no replace needed
+    u = r["results"][0]["image_uuid"]
+    assert statuses(r) == ["changed"] and gw.main["p3"] == "img-old" and gw.blobs[u] == _png() and [w[0] for w in gw.writes] == ["create_image"]
+    e = conn.catalog_journal.entries("1")[0]
+    assert e["set_main"] is False and e["field"] == "add_image"
+    assert statuses(conn.catalog.undo_operation(1, b_dryRunIn=False)) == ["changed"]
+    assert gw.nodes["image"][u]["deleted"] and gw.main["p3"] == "img-old"
+
+
+def test_attach_without_set_as_main_on_card_without_main_does_not_create_one(img_conn):
+    conn, gw, _ = img_conn
+    conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/2.png", "set_as_main": False}], b_dryRunIn=False)
+    assert "p1" not in gw.main and any(n["owner_uuid"] == "p1" for n in gw.nodes["image"].values())
+
+
+def test_list_product_images_marks_main_forbidden_and_unsupported(img_conn):
+    conn, gw, _ = img_conn
+    gw.nodes["image"]["img-webp"] = {"uuid": "img-webp", "name": "x.webp", "file_name": "x.webp", "owner_uuid": "p3", "deleted": False}
+    gw.nodes["image"]["img-f"] = {"uuid": "img-f", "name": "f.jpg", "file_name": "f.jpg", "owner_uuid": "p-forb", "deleted": False}
+    r = conn.catalog.list_product_images(["00000010003", "00000019999", "nope", "00000010001"])
+    d = {c["code"]: c for c in r["cards"]}
+    assert r["not_found"] == ["nope"] and d["00000010001"]["images"] == [] and d["00000010001"]["main_image"] is None
+    assert d["00000010003"]["main_image"] == "img-old" and d["00000019999"]["forbidden"] is True
+    assert [(i["uuid"], i["is_main"], i["opens_in_1c"]) for i in d["00000010003"]["images"]] == [("img-old", True, True), ("img-webp", False, False)]
+    with pytest.raises(ValidationError):
+        conn.catalog.list_product_images([])
+
+
+def _more_images(gw):
+    gw.nodes["image"]["img-2"] = {"uuid": "img-2", "name": "2.png", "file_name": "2.png", "owner_uuid": "p3", "deleted": False}
+    gw.nodes["image"]["img-webp"] = {"uuid": "img-webp", "name": "x.webp", "file_name": "x.webp", "owner_uuid": "p3", "deleted": False}
+
+
+def test_set_main_product_image_dry_run_real_and_undo(img_conn):
+    conn, gw, _ = img_conn
+    _more_images(gw)
+    row = {"code": "00000010003", "image_uuid": "img-2", "expected_main_image": "img-old"}
+    r = conn.catalog.set_main_product_image([row])
+    assert statuses(r) == ["would_change"] and r["results"][0]["main_old"] == "img-old" and gw.main["p3"] == "img-old" and gw.writes == []
+    assert statuses(conn.catalog.set_main_product_image([row], b_dryRunIn=False)) == ["changed"] and gw.main["p3"] == "img-2"
+    assert statuses(conn.catalog.set_main_product_image([row], b_dryRunIn=False)) == ["conflict"]          # main is img-2 now, not img-old
+    assert statuses(conn.catalog.set_main_product_image([{"code": "00000010003", "image_uuid": "img-2"}], b_dryRunIn=False)) == ["skipped"]
+    assert statuses(conn.catalog.undo_operation(1, b_dryRunIn=False)) == ["changed"] and gw.main["p3"] == "img-old"
+
+
+def test_set_main_product_image_refuses_foreign_deleted_unsupported_and_forbidden(img_conn):
+    conn, gw, _ = img_conn
+    _more_images(gw)
+    gw.nodes["image"]["img-f"] = {"uuid": "img-f", "name": "f.jpg", "file_name": "f.jpg", "owner_uuid": "p-forb", "deleted": False}
+    r = conn.catalog.set_main_product_image([
+        {"code": "00000010001", "image_uuid": "img-2"},            # belongs to another card
+        {"code": "00000010011", "image_uuid": "img-dead"},         # deleted
+        {"code": "00000010003", "image_uuid": "img-webp"},         # 1C cannot open it
+        {"code": "00000019999", "image_uuid": "img-f"},            # forbidden group
+        {"code": "00000010003", "image_uuid": ""}], b_dryRunIn=False)
+    assert statuses(r) == ["error", "error", "error", "forbidden", "error"]
+    assert r["results"][2]["reason_code"] == "unsupported_format" and gw.writes == [] and gw.main["p3"] == "img-old"
+
+
+def test_set_main_product_image_second_row_for_same_card_sees_the_first_in_dry_run(img_conn):
+    conn, gw, _ = img_conn
+    _more_images(gw)
+    r = conn.catalog.set_main_product_image([{"code": "00000010003", "image_uuid": "img-2"}, {"code": "00000010003", "image_uuid": "img-2"}])
+    assert statuses(r) == ["would_change", "skipped"]
