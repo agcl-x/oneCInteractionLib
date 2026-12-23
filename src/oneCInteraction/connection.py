@@ -411,6 +411,15 @@ class Connection:
         if self.read_only and not b_dryRunIn:
             raise ReadOnlyError("З'єднання працює в режимі «тільки читання» (read_only=True). Запис вимкнено.")
 
+    @staticmethod
+    def _selection_value(c_selIn, n_indexIn: int, s_nameIn: str):
+        """Column value by INDEX: a column named like a method of the selection ('Количество', 'Следующий', 'Получить') would come back as
+        '<bound method ...>' when read by attribute. Falls back to the attribute only when Get is unavailable."""
+        try:
+            return c_selIn.Get(n_indexIn)
+        except Exception:  # noqa: BLE001
+            return getattr(c_selIn, s_nameIn)
+
     def query_rows(self, s_textIn: str, d_paramsIn: dict = None, n_limitIn: int = None) -> list:
         """Runs a 1C query and returns a list of dicts with JSON-safe values (column name -> value).
         At most n_limitIn rows are read (default 1000). Parameters go through Query.SetParameter."""
@@ -431,8 +440,8 @@ class Connection:
                 l_rows = []
                 while c_sel.Next() and len(l_rows) < n_limit:
                     # columns aliased '...Ref' come back as the UUID string of the reference (not its presentation)
-                    l_rows.append({s: (uuid_of(c_v8, getattr(c_sel, s)) if s.endswith("Ref") else to_simple(c_v8, getattr(c_sel, s)))
-                                   for s in l_names})
+                    l_vals = [self._selection_value(c_sel, i, s) for i, s in enumerate(l_names)]
+                    l_rows.append({s: (uuid_of(c_v8, c) if s.endswith("Ref") else to_simple(c_v8, c)) for s, c in zip(l_names, l_vals)})
                 return l_rows
             except OneCError:
                 raise
