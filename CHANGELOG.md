@@ -8,6 +8,14 @@
 New `price_type` (name, e.g. "Розничная") on `create_customer_order`, `create_invoice` and `create_realization` (without an order) overrides the contract's
 price type; an unknown name is a validation error.
 
+### Added: `replace_product_in_documents`
+Replaces a duplicate card by the main one inside existing documents (`items: [{source_code, target_code, variety_map?}]`): posted documents are posted again
+with the same date and number, unposted ones stay unposted; quantity, price, sum, VAT, warehouse, unit and date are not touched. The variety is matched by equal
+property values (or `variety_map`): `variety_not_found` / `variety_ambiguous`; the row's unit is matched by classifier unit and coefficient: `unit_differs`.
+One pair = one database transaction; after the write the stock of both cards per warehouse, a new negative balance, the source being empty, remaining rows of the
+source and the debts total are checked, any failure rolls the pair back (`stock_check_failed`, `negative_stock`, `settlements_changed`, `period_closed`).
+Price-setting documents are only listed. The journal keeps the old rows; `undo_operation` writes them back and posts again. NOT verified on a real base (writes, posting, transactions via COM).
+
 ### Changed: `move_products` into the protected group
 `allow_protected_target: true` (per item) lets a card be moved INTO `00000004525` («- Товари -») or its subgroups (`Connection.catalog_protected_targets`);
 without the flag the target stays `forbidden`. Group `00000004661` stays closed, and cards that already lie in a protected group are never moved. Journal and undo as usual.

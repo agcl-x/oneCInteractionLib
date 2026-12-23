@@ -16,6 +16,7 @@ from . import image_fetch
 from ._normalize import norm
 from .catalog_journal import Journal
 from .catalog_merge import CatalogMergeMixin
+from .catalog_replace import CatalogReplaceMixin
 from .errors import NotFoundError, OneCError, ValidationError
 from .log import log_sys
 
@@ -158,7 +159,7 @@ class _Ctx:
         self.owner_varieties.clear()
 
 
-class CatalogEditManager(CatalogMergeMixin):
+class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
     """`connection.catalog`: batch tools for editing the catalog. Every method returns a JSON-friendly dict
     {tool, dry_run, operation, database, summary, incomplete, warnings, results[...]}."""
 
@@ -235,7 +236,13 @@ class CatalogEditManager(CatalogMergeMixin):
 
     def _apply_row(self, c_ctxIn, s_toolIn: str, n_opIn: int, n_rowIn: int, c_planIn: _Plan, d_rowIn: dict) -> str:
         l_done = []
+        b_tx = any(ch["kind"] == "docedit" for ch in c_planIn.changes) and hasattr(self.gw, "tx_begin")
+        l_pending = []                      # in a transaction the journal is written only after the commit
+        b_began = False
         try:
+            if b_tx:
+                self.gw.tx_begin()
+                b_began = True
             for ch in c_planIn.changes:
                 c_made = self._apply(ch)
                 if ch["kind"] == "check":
@@ -255,10 +262,23 @@ class CatalogEditManager(CatalogMergeMixin):
                     ch["new"] = {**ch["new"], "uuid": c_made["uuid"]}
                     d_rowIn["image_uuid"] = c_made["uuid"]
                     ch.pop("_data", None)            # the bytes must never reach the journal
+                if b_tx:
+                    l_pending.append(ch)
+                    continue
                 d_e = self.journal.add(n_opIn, n_rowIn, {"tool": s_toolIn, **{k: v for k, v in ch.items() if not k.startswith("_")}})
                 l_done.append((ch, d_e))
+            if b_tx:
+                self.gw.tx_commit()
+                for ch in l_pending:
+                    if ch["kind"] != "pair_check":
+                        self.journal.add(n_opIn, n_rowIn, {"tool": s_toolIn, **{k: v for k, v in ch.items() if not k.startswith("_")}})
         except Exception as e:  # noqa: BLE001  roll the row back so a row is all-or-nothing
             l_back = []
+            if b_began:
+                try:
+                    self.gw.tx_rollback()
+                except Exception as e2:  # noqa: BLE001
+                    log_sys(f"Transaction rollback failed: {e2}", 1)
             for ch, d_e in reversed(l_done):
                 try:
                     self._revert(ch)
@@ -269,8 +289,8 @@ class CatalogEditManager(CatalogMergeMixin):
             for ch in c_planIn.changes:
                 if ch.get("uuid"):
                     c_ctxIn.drop(ch["uuid"])
-            d_rowIn["reason"] = f"{e}" + (f" (попередні зміни рядка відкочено: {len(l_back)})" if l_done else "")
-            d_rowIn["reason_code"] = "write_failed"
+            d_rowIn["reason"] = f"{e}" + (f" (попередні зміни рядка відкочено: {len(l_back)})" if l_done else "") + (" Транзакцію відкочено." if b_began else "")
+            d_rowIn["reason_code"] = getattr(e, "code", "write_failed")
             return "error"
         d_rowIn["op"] = f"{n_opIn}.{n_rowIn}"
         return "changed"
@@ -280,6 +300,8 @@ class CatalogEditManager(CatalogMergeMixin):
 
     def _apply(self, d_chIn: dict):
         k = d_chIn["kind"]
+        if k in ("docedit", "pair_check"):
+            return self._apply_replace(d_chIn)
         if k in ("doc", "regmove", "check"):
             return self._apply_merge(d_chIn)
         if k == "attr":
@@ -318,6 +340,8 @@ class CatalogEditManager(CatalogMergeMixin):
         if k == "image":
             self.gw.set_main_image(d_chIn["uuid"], d_chIn.get("old") or "")
             self.gw.set_attr("image", d_chIn["new"]["uuid"], "deletion_mark", True)
+        elif k in ("docedit", "pair_check"):
+            self._revert_replace(d_chIn)
         elif k in ("doc", "regmove", "check"):
             self._revert_merge(d_chIn)
         elif k == "create":
@@ -1029,6 +1053,8 @@ class CatalogEditManager(CatalogMergeMixin):
             return "Об'єкт вже позначений на видалення." if d["deleted"] else ""
         if k in ("doc", "regmove"):
             return self._differs_merge(d_eIn)
+        if k in ("docedit", "pair_check"):
+            return self._differs_replace(d_eIn)
         if k == "attr" and d_eIn["field"] == "owner":
             if d_eIn["type"] != "variety":
                 return ""

@@ -1,5 +1,6 @@
 """Helpers shared by catalog_edit and catalog_merge (plans, value comparison, variety names)."""
 from ._normalize import norm
+from .errors import OneCError
 
 
 def _s(c_in) -> str:
@@ -70,6 +71,13 @@ def rename_in_name(s_nameIn: str, s_oldIn: str, s_newIn: str):
         if n > 1:
             return None, "ambiguous"
     return None, "absent"
+
+
+class RowError(OneCError):
+    """A failure of one row with its own reason_code (period_closed, negative_stock, stock_check_failed, ...)."""
+    def __init__(self, s_codeIn: str, s_msgIn: str):
+        super().__init__(s_msgIn)
+        self.code = s_codeIn
 
 
 class _Plan:
