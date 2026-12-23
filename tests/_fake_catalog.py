@@ -65,6 +65,10 @@ class FakeGateway:
             self.reg[(u, pr)] = self._desc(v)
         self.reg[("p2", "pr-weight")] = 42.0
         self.usage_override = {}
+        self.nodes["image"] = {"img-old": {"uuid": "img-old", "name": "old.jpg", "file_name": "old.jpg", "owner_uuid": "p3", "deleted": False},
+                               "img-dead": {"uuid": "img-dead", "name": "dead.jpg", "file_name": "dead.jpg", "owner_uuid": "pv2", "deleted": True}}
+        self.main = {"p3": "img-old", "pv2": "img-dead"}      # card uuid -> main image uuid
+        self.blobs = {}
 
     def _desc(self, u):
         v = self.nodes["value"][u]
@@ -177,6 +181,25 @@ class FakeGateway:
             self.reg.pop((uuid, prop), None)
         else:
             self.reg[(uuid, prop)] = copy.deepcopy(value) if not isinstance(value, dict) else self._desc(value["uuid"])
+
+    def main_image(self, card):
+        u = self.main.get(card)
+        return copy.deepcopy(self.nodes["image"][u]) if u else None
+
+    def create_image(self, card, file_name, data):
+        self._fail("create_image")
+        self.writes.append(("create_image", card, file_name, len(data)))
+        n = self._new("image", {"name": file_name, "file_name": file_name, "owner_uuid": card, "deleted": False})
+        self.blobs[n["uuid"]] = data
+        return n
+
+    def set_main_image(self, card, image):
+        self._fail("set_main_image")
+        self.writes.append(("set_main_image", card, image))
+        if image:
+            self.main[card] = image
+        else:
+            self.main.pop(card, None)
 
     def assignment_groups(self, prop):
         return [g for p, g in self.assignments if p == prop]

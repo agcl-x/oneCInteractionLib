@@ -181,6 +181,11 @@ class Connection:
         self.catalog_time_budget = None
         self.catalog_property_assignments = {}      # {'card': 'assignment name', 'variety': '...'} for create_property
         self.catalog_assignment_register = {"name": "НазначенияСвойствОбъектов", "property": "Свойство", "object": "Объект"}
+        # attach_product_image: only these hosts (and their subdomains) may be downloaded from; empty = downloading is off
+        self.catalog_image_hosts = ()
+        self.catalog_image_max_bytes = 8 * 1024 * 1024
+        self.catalog_image_timeout = 15
+        self.catalog_image_allow_http = False
         self._catalog_journal = None
 
         # Managers (Composition)
