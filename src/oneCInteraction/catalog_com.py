@@ -280,21 +280,51 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
     # ---- product images (Справочник.ХранилищеДополнительнойИнформации, main one = Номенклатура.ОсновноеИзображение) ----
     def image_info(self, s_imageUuidIn: str):
         """{'uuid','name','file_name','owner_uuid','deleted'} of a storage item, None when it does not exist."""
-        l_rows = self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, ИмяФайла AS FileName, Объект AS ownerRef, ПометкаУдаления AS Deleted "
-                         "FROM Справочник.ХранилищеДополнительнойИнформации WHERE Ссылка = &R", {"R": self.ref("image", s_imageUuidIn)}, 1)
+        l_rows = self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, ИмяФайла AS FileName, Объект AS ownerRef, ПометкаУдаления AS Deleted, "
+                         "ПРЕДСТАВЛЕНИЕ(ВидДанных) AS Kind FROM Справочник.ХранилищеДополнительнойИнформации WHERE Ссылка = &R",
+                         {"R": self.ref("image", s_imageUuidIn)}, 1)
         return None if not l_rows else {"uuid": l_rows[0]["uuidRef"], "name": str(l_rows[0].get("Name", "") or ""), "file_name": str(l_rows[0].get("FileName", "") or ""),
-                                        "owner_uuid": l_rows[0].get("ownerRef", "") or "", "deleted": bool(l_rows[0].get("Deleted"))}
+                                        "owner_uuid": l_rows[0].get("ownerRef", "") or "", "deleted": bool(l_rows[0].get("Deleted")),
+                                        "kind": str(l_rows[0].get("Kind", "") or "")}
 
     def images_of(self, l_cardUuidsIn: list) -> dict:
         """card uuid -> [{'uuid','name','file_name'}] of the living storage items owned by the cards (oldest first)."""
         d_out = {u: [] for u in l_cardUuidsIn}
         for i in range(0, len(l_cardUuidsIn), 200):
-            l_rows = self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, ИмяФайла AS FileName, Объект AS ownerRef "
+            l_rows = self._q("SELECT Ссылка AS uuidRef, Наименование AS Name, ИмяФайла AS FileName, Объект AS ownerRef, ПРЕДСТАВЛЕНИЕ(ВидДанных) AS Kind "
                              "FROM Справочник.ХранилищеДополнительнойИнформации WHERE Объект В (&O) AND ПометкаУдаления = ЛОЖЬ ORDER BY Объект, Ссылка",
                              {"O": self._array([self.ref("nomenclature", u) for u in l_cardUuidsIn[i:i + 200]])})
             for r in l_rows:
-                d_out.setdefault(r["ownerRef"], []).append({"uuid": r["uuidRef"], "name": str(r.get("Name", "") or ""), "file_name": str(r.get("FileName", "") or "")})
+                d_out.setdefault(r["ownerRef"], []).append({"uuid": r["uuidRef"], "name": str(r.get("Name", "") or ""), "file_name": str(r.get("FileName", "") or ""),
+                                                  "kind": str(r.get("Kind", "") or "")})
         return d_out
+
+    _IMAGE_KIND_ENUM = "ВидыДополнительнойИнформацииОбъектов"      # name used when the metadata lookup below fails
+    IMAGE_KIND = "Изображение"
+
+    def _image_kind_mgr(self):
+        """Enum manager of ВидДанных. The 1C card form shows a picture only when the item's kind is «Изображение» (empty kind: «Невідповідність типів»)."""
+        if "kind_mgr" not in self._refs:
+            c_v8, s_name = self.c_v8, self._IMAGE_KIND_ENUM
+            try:
+                c_attr = c_v8.Метаданные.Справочники.ХранилищеДополнительнойИнформации.Реквизиты.Найти("ВидДанных")
+                s_name = str(c_v8.Метаданные.НайтиПоТипу(c_attr.Тип.Типы().Получить(0)).Имя)
+            except Exception as e:  # noqa: BLE001
+                log_sys(f"Enum of ВидДанных not found via metadata ({e}); trying '{s_name}'", 1)
+            try:
+                c_mgr = getattr(c_v8.Enums, s_name)
+                getattr(c_mgr, self.IMAGE_KIND)
+            except Exception as e:
+                raise OneCError(f"Не вдалося знайти значення «{self.IMAGE_KIND}» перелічення виду даних сховища ({s_name}): {e}") from e
+            self._refs["kind_mgr"] = c_mgr
+        return self._refs["kind_mgr"]
+
+    def set_image_kind(self, s_imageUuidIn: str, b_imageIn: bool) -> None:
+        """ВидДанных of a storage item: «Изображение» (True) or empty (False)."""
+        c_mgr = self._image_kind_mgr()
+        c_obj = self.ref("image", s_imageUuidIn).GetObject()
+        c_obj.ВидДанных = getattr(c_mgr, self.IMAGE_KIND) if b_imageIn else c_mgr.EmptyRef()
+        self.conn.com_write(c_obj, "зображення (вид даних)")
 
     def main_image(self, s_cardUuidIn: str):
         """The card's main image as image_info, or None when there is none."""
@@ -310,6 +340,7 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
         c_img.Объект = self.ref("nomenclature", s_cardUuidIn)
         c_img.Наименование = s_fileNameIn
         c_img.ИмяФайла = s_fileNameIn
+        c_img.ВидДанных = getattr(self._image_kind_mgr(), self.IMAGE_KIND)
         n_fd, s_tmp = tempfile.mkstemp(suffix=os.path.splitext(s_fileNameIn)[1])
         try:
             with os.fdopen(n_fd, "wb") as f:
@@ -321,7 +352,8 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
                 os.remove(s_tmp)
             except OSError:
                 pass
-        return {"uuid": uuid_of(self.c_v8, c_img.Ссылка), "name": s_fileNameIn, "file_name": s_fileNameIn, "owner_uuid": s_cardUuidIn, "deleted": False}
+        return {"uuid": uuid_of(self.c_v8, c_img.Ссылка), "name": s_fileNameIn, "file_name": s_fileNameIn, "owner_uuid": s_cardUuidIn, "deleted": False,
+                "kind": self.IMAGE_KIND}
 
     def set_main_image(self, s_cardUuidIn: str, s_imageUuidIn: str) -> None:
         """Makes the storage item the card's main image ('' = clears it)."""

@@ -65,6 +65,9 @@ New `Connection` attributes: `catalog_forbidden_codes`, `catalog_journal_path` (
 `catalog_property_assignments`, `catalog_assignment_register`; new `Connection.describe_target()` (database without credentials).
 Nothing existing changes. `assign_property_to_groups` is unverified against a real base: the register `НазначенияСвойствОбъектов` is not in the metadata dump.
 
+### Fixed: pictures are now stored with ВидДанных = «Изображение»; new `catalog.fix_product_images`
+Pictures written by earlier versions had an empty data kind, and the 1C card form failed with «Невідповідність типів» (`ЭлементыФормы.ОсновноеИзображение`). New files get the kind; `fix_product_images` repairs the old ones (journal and undo); `set_main_product_image` refuses files without the kind.
+
 ### Added: `set_as_main=false` in `attach_product_image`, `catalog.list_product_images`, `catalog.set_main_product_image`
 Add a secondary picture without touching the main one, list a card's pictures, choose the main one among existing pictures (journal and undo like the rest).
 

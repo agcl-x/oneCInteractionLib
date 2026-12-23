@@ -92,8 +92,9 @@ class FakeGateway:
         self.settlements = 100.0
         self.post_drops_stock = False       # simulate a posting that does not move the stock
         self.in_tx = None
-        self.nodes["image"] = {"img-old": {"uuid": "img-old", "name": "old.jpg", "file_name": "old.jpg", "owner_uuid": "p3", "deleted": False},
-                               "img-dead": {"uuid": "img-dead", "name": "dead.jpg", "file_name": "dead.jpg", "owner_uuid": "pv2", "deleted": True}}
+        self.nodes["image"] = {"img-old": {"uuid": "img-old", "name": "old.jpg", "file_name": "old.jpg", "owner_uuid": "p3", "deleted": False, "kind": "Изображение"},
+                               "img-dead": {"uuid": "img-dead", "name": "dead.jpg", "file_name": "dead.jpg", "owner_uuid": "pv2", "deleted": True, "kind": "Изображение"}}
+        self.IMAGE_KIND = "Изображение"
         self.main = {"p3": "img-old", "pv2": "img-dead"}      # card uuid -> main image uuid
         self.blobs = {}
 
@@ -225,13 +226,18 @@ class FakeGateway:
         return copy.deepcopy(n) if n else None
 
     def images_of(self, cards):
-        return {c: [{"uuid": n["uuid"], "name": n["name"], "file_name": n["file_name"]} for n in self.nodes["image"].values()
+        return {c: [{"uuid": n["uuid"], "name": n["name"], "file_name": n["file_name"], "kind": n.get("kind", "Изображение")} for n in self.nodes["image"].values()
                     if n["owner_uuid"] == c and not n["deleted"]] for c in cards}
+
+    def set_image_kind(self, uuid, on):
+        self._fail("set_image_kind")
+        self.writes.append(("set_image_kind", uuid, on))
+        self.nodes["image"][uuid]["kind"] = "Изображение" if on else ""
 
     def create_image(self, card, file_name, data):
         self._fail("create_image")
         self.writes.append(("create_image", card, file_name, len(data)))
-        n = self._new("image", {"name": file_name, "file_name": file_name, "owner_uuid": card, "deleted": False})
+        n = self._new("image", {"name": file_name, "file_name": file_name, "owner_uuid": card, "deleted": False, "kind": "Изображение"})
         self.blobs[n["uuid"]] = data
         return n
 
