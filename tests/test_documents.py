@@ -241,6 +241,41 @@ class SupplierOrderTestCase(unittest.TestCase):
         self.assertEqual(c.c_v8.Documents.СчетНаОплатуПокупателю.CreateDocument.return_value.Комментарий, "C-1")
 
 
+class CustomerOrderTestCase(unittest.TestCase):
+    def test_read_only_and_dry_run(self):
+        with self.assertRaises(ReadOnlyError):
+            make_conn().documents.create_customer_order("1", "1", ITEMS)
+        c = conn([{"Qty": 0.0}])
+        r = c.documents.create_customer_order("1", "1", ITEMS, b_dryRunIn=True, s_priceTypeIn="Розничная")
+        self.assertTrue(r.b_dry_run and r.b_ok)
+        self.assertEqual((r.d_fields["total"], r.d_fields["price_type"]), (200.0, "Розничная"))
+        self.assertIn("на складі", r.l_warnings[0])  # a customer order may exceed stock
+        c.c_v8.Documents.ЗаказПокупателя.CreateDocument.assert_not_called()
+
+    def test_real_run_saves_unposted_with_price_type(self):
+        c = conn([{"Qty": 0.0}], read_only=False)
+        r = c.documents.create_customer_order("1", "1", ITEMS, s_commentIn="C-9", s_priceTypeIn="Розничная")
+        doc = c.c_v8.Documents.ЗаказПокупателя.CreateDocument.return_value
+        doc.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Write)
+        self.assertFalse(r.b_posted)
+        self.assertEqual(doc.Комментарий, "C-9")
+        self.assertEqual(doc.СкладГруппа, c.c_v8.Catalogs.Склады.FindByCode.return_value)
+        self.assertEqual(doc.Товары.Add.call_count, 1)
+
+    def test_unknown_price_type_is_an_error(self):
+        c = conn([{"Qty": 0.0}])
+        c.documents.c_connection.first_ref = lambda t, p=None: None if "ТипыЦен" in t else mref("nom")
+        r = c.documents.create_customer_order("1", "1", ITEMS, b_dryRunIn=True, s_priceTypeIn="Нема")
+        self.assertTrue(any("Тип цін 'Нема'" in e for e in r.l_errors))
+
+    def test_price_type_override_for_invoice_and_realization(self):
+        c = conn([{"Qty": 9.0, "Price": 7.0}], read_only=False)
+        for call, name in ((c.documents.create_invoice, "СчетНаОплатуПокупателю"), (c.documents.create_realization, "РеализацияТоваровУслуг")):
+            r = call("1", "1", [{"article": "A", "quantity": 1}], b_dryRunIn=True, s_priceTypeIn="Оптовая")
+            self.assertEqual(r.d_fields["price_type"], "Оптовая")
+            getattr(c.c_v8.Documents, name).CreateDocument.assert_not_called()
+
+
 class WarehouseAndOrganisationTestCase(unittest.TestCase):
     def _empty(self):
         return mref("пусто", b_empty=True)

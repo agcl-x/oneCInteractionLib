@@ -387,7 +387,7 @@ Properties/values are never created silently: `create`, `update` and `add_variet
 (3) `PRESENTATION(Значение)` format of numbers/dates in the register, e.g. `run_query("SELECT TOP 20 Свойство.Наименование AS P, PRESENTATION(Значение) AS V FROM РегистрСведений.ЗначенияСвойствОбъектов")`.
 
 ### Documents (`documents`, `customers.search`)
-`customers.search(query)` (name, code, ЄДРПОУ, ІПН, phone kept in the comment by `create`), `documents.create_sales_order / create_realization (with or without an order) / create_receipt / create_invoice / create_return`,
+`customers.search(query)` (name, code, ЄДРПОУ, ІПН, phone kept in the comment by `create`), `documents.create_customer_order / create_sales_order / create_realization (with or without an order) / create_receipt / create_invoice / create_return`,
 `get`, `post`, `unpost`, `print(type, id, form)` (PDF bytes). Items: `{"article" | "code", "characteristic", "quantity", "price"?, "discount"?}`; a missing price comes from the contract price type (`ЦеныНоменклатуры`).
 Validation: counterparty and contract exist (a customer without a contract gets one, a supplier without one is an error), product exists, quantity > 0, price >= 0, low stock = warning only.
 
