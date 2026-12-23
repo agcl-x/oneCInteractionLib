@@ -184,12 +184,14 @@ class Connection:
         self.catalog_assignment_register = {"name": "НазначенияСвойствОбъектов", "property": "Свойство", "object": "Объект"}
         # Part 2 (merging duplicates): documents that move stock, as a mapping checked against the live metadata before use:
         # {'document': name, 'table': tabular section, 'header': {field: key}, 'row': {field: key}}; keys: comment | product, from_variety,
-        # to_variety, to_product, qty, warehouse. 'stock_move' (card -> variety of another card) is left to the 1C developer.
+        # to_variety, to_product, qty, warehouse. 'stock_move' (variety -> variety of another card) is a decomposition document, see catalog_com_stockmove.
         self.catalog_documents = {
             "char_correction": {"document": "КорректировкаСерийИХарактеристикТоваров", "table": "Товары", "header": {},
                                 "row": {"Номенклатура": "product", "ХарактеристикаНоменклатуры": "from_variety", "НоваяХарактеристикаНоменклатуры": "to_variety",
                                         "Количество": "qty", "Склад": "warehouse"}},
-            "stock_move": None}
+            # stock_move: КомплектацияНоменклатуры, ВидОперации = разукомплектация (source variety in the header, target in «Комплектующие»)
+            "stock_move": {"kind": "decompose", "document": "КомплектацияНоменклатуры", "table": "Комплектующие", "operation": "разукомплектация",
+                           "issue_method": "Со склада"}}
         # attach_product_image: only these hosts (and their subdomains) may be downloaded from; empty = downloading is off
         self.catalog_image_hosts = ()
         self.catalog_image_max_bytes = 15 * 1024 * 1024

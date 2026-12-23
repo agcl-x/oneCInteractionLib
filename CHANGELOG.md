@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (move_stock_to_variety)
+- `move_stock_to_variety` is rewritten: items `{source_code, source_variety_uuid?, target_variety_uuid, warehouse_uuid?, qty?, comment?}`; each source variety goes to its own
+  target variety, one posted document per pair «variety + warehouse»: `КомплектацияНоменклатуры`, ВидОперации «разукомплектация» (header = source, «Комплектующие» = one
+  target row, ДоляСтоимости 1). Organisation, accounting flags and the responsible person are copied from the latest posted document of that operation.
+  Stops: negative or too small balance, reserve (ТоварыВРезервеНаСкладах), open orders, different stock units, forbidden group. After the write the balances of source and
+  target on every warehouse are compared. Undo cancels the documents. Default comment «Обʼєднання дублів: код source → код target».
+- New gateway mixin `catalog_com_stockmove` (stock_unit, blocking, create_decomposition). Not run on a real base (writes, enum lookup by presentation).
+
 ## Unreleased (fix)
 - Fix: `add_variety` / `characteristics.list_for_product` no longer read `Код` of `ХарактеристикиНоменклатуры` (the catalog has none; the UUID stands in for the code). A test scans the sources for it.
 - `replace_product_in_documents` also moves the source's barcodes to the target (varieties matched like in the documents or by `variety_map`; unmatched ones stay and are listed in `barcodes_not_moved`); undo moves them back.

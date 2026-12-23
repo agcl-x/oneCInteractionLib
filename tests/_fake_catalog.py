@@ -74,6 +74,7 @@ class FakeGateway:
                        {"id": "pr3", "owner": "pv", "variety": "var-1", "price_type": "Роздріб", "price": 90.0}]
         self.barcodes = [{"id": "b1", "owner": "pv3", "variety": "var-4", "barcode": "111"}, {"id": "b2", "owner": "pv3", "variety": "var-5", "barcode": "222"},
                          {"id": "b3", "owner": "p1", "variety": "", "barcode": "333"}]
+        self.blocked = {}
         self.attachments = {"att1": "p1"}
         self.orders = {}
         self.docs = {}
@@ -357,6 +358,18 @@ class FakeGateway:
         self.docs[u] = {"rows": copy.deepcopy(rows), "posted": True, "deleted": False}
         self._post(rows, 1)
         return {"uuid": u, "number": f"N{len(self.docs)}"}
+
+    def create_decomposition(self, doc_map, d_in):
+        self._fail("create_decomposition")
+        self.writes.append(("create_decomposition", doc_map["document"], d_in["qty"], d_in["warehouse_uuid"], d_in["source"]["variety"], d_in["target"]["variety"], d_in["comment"]))
+        return self.create_stock_document(doc_map, {}, d_in["rows"], True)
+
+    def stock_unit(self, product):
+        return copy.deepcopy((self.units.get(product) or [{"uuid": "u-" + product, "name": "шт", "coef": 1.0, "class": "796"}])[0])
+
+    def blocking(self, product, variety, warehouse=""):
+        d = self.blocked.get((product, variety, warehouse)) or self.blocked.get((product, variety, "")) or {}
+        return {"reserve": d.get("reserve", 0.0), "orders": d.get("orders", {}), "unchecked": d.get("unchecked", [])}
 
     def cancel_document(self, document, uuid):
         self.writes.append(("cancel_document", document, uuid))

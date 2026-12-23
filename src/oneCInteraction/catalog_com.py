@@ -9,6 +9,7 @@ from .errors import NotFoundError, OneCError, ValidationError
 from .log import log_sys
 from .catalog_com_docs import DocGatewayMixin
 from .catalog_com_merge import MergeGatewayMixin
+from .catalog_com_stockmove import StockMoveGatewayMixin
 
 _KINDS = {
     "nomenclature": ("Справочник.Номенклатура", "Catalogs", "Номенклатура",
@@ -48,7 +49,7 @@ def value_desc(r: dict):
     return None if v is None or v == "" else v
 
 
-class ComGateway(MergeGatewayMixin, DocGatewayMixin):
+class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
     """Real 1C access. One instance per Connection; all methods must run in the connection's COM thread."""
 
     def __init__(self, c_connectionIn):
