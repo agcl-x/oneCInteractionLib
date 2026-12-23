@@ -191,7 +191,7 @@ class Connection:
             "stock_move": None}
         # attach_product_image: only these hosts (and their subdomains) may be downloaded from; empty = downloading is off
         self.catalog_image_hosts = ()
-        self.catalog_image_max_bytes = 8 * 1024 * 1024
+        self.catalog_image_max_bytes = 15 * 1024 * 1024
         self.catalog_image_timeout = 15
         self.catalog_image_allow_http = False
         self._catalog_journal = None
