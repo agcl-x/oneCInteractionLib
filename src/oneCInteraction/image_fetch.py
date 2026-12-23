@@ -2,6 +2,7 @@
 
 The server fetches whatever URL it is given, so the rules are strict:
   * only hosts from an explicit allow-list (exact host or a subdomain of an entry); an empty list refuses everything;
+    the entry '*' allows any host (all the other rules below still apply);
   * https only (http must be switched on explicitly), no credentials in the URL, only the default port;
   * every address the host resolves to must be public (no loopback, private, link-local, reserved), and the connection
     goes to the address that was checked (no second DNS lookup, so no DNS rebinding);
@@ -19,7 +20,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from .errors import ValidationError
 
 MAX_REDIRECTS = 3
-DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_BYTES = 15 * 1024 * 1024
 DEFAULT_TIMEOUT = 15
 EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}
 _GENERIC_TYPES = ("", "application/octet-stream", "binary/octet-stream", "application/x-octet-stream")
@@ -53,12 +54,15 @@ def sniff_type(b_dataIn: bytes) -> str:
 def normalize_hosts(c_hostsIn) -> tuple:
     """'a.com, *.b.com' or a list -> ('a.com', 'b.com') lower-case, without wildcards (an entry also covers its subdomains)."""
     l_raw = c_hostsIn.replace(";", ",").split(",") if isinstance(c_hostsIn, str) else list(c_hostsIn or [])
+    if any(str(x).strip() == "*" for x in l_raw):
+        return ("*",)
     return tuple(h for h in (str(x).strip().lower().lstrip("*").lstrip(".").rstrip(".") for x in l_raw) if h)
 
 
 def host_allowed(s_hostIn: str, c_allowedIn) -> bool:
     s_host = (s_hostIn or "").lower().rstrip(".")
-    return any(s_host == h or s_host.endswith("." + h) for h in normalize_hosts(c_allowedIn))
+    l_allowed = normalize_hosts(c_allowedIn)
+    return bool(s_host) and ("*" in l_allowed or any(s_host == h or s_host.endswith("." + h) for h in l_allowed))
 
 
 def _resolve(s_hostIn: str, n_portIn: int) -> list:

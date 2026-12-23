@@ -136,3 +136,17 @@ def test_http_errors(net):
 def test_normalize_hosts():
     assert image_fetch.normalize_hosts("A.com, *.b.com ;.c.com.") == ("a.com", "b.com", "c.com")
     assert image_fetch.normalize_hosts(None) == ()
+
+
+def test_star_allows_any_public_host_but_keeps_other_limits(net):
+    assert image_fetch.normalize_hosts("a.com, *") == ("*",)
+    net["queue"].append(Resp())
+    assert image_fetch.fetch_image("https://anything.example.org/a.png", ("*",)).extension == ".png"
+    net["ips"]["intranet.example.org"] = ["10.0.0.7"]
+    with pytest.raises(ValidationError, match="непублічну"):
+        image_fetch.fetch_image("https://intranet.example.org/a.png", "*")
+    with pytest.raises(ValidationError, match="https"):
+        image_fetch.fetch_image("http://anything.example.org/a.png", "*")
+    net["queue"].append(Resp(body=b"<html></html>"))
+    with pytest.raises(ValidationError, match="не схожий"):
+        image_fetch.fetch_image("https://anything.example.org/a.png", "*")
