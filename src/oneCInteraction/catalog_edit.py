@@ -1140,12 +1140,15 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             c_img = l_last[1]
             s_file = self._image_file_name(d, c_img, d_c["code"])
             d_row.update(file_name=s_file, content_type=c_img.content_type, size=len(c_img.data), sha256=c_img.sha256)
+            if c_img.converted_from:
+                d_row["converted_from"] = c_img.converted_from
             if b_dryRunIn:
                 d_virtual[d_c["uuid"]] = {"uuid": "virtual:" + d_c["uuid"], "name": s_file, "deleted": False}
             return _Plan("ok", d_rowIn=d_row, l_changesIn=[{
                 "kind": "image", "type": "nomenclature", "uuid": d_c["uuid"], "field": "main_image", "code": d_c["code"], "name": d_c["name"],
                 "old": d_main["uuid"] if d_main else "",
-                "new": {"file_name": s_file, "size": len(c_img.data), "sha256": c_img.sha256, "content_type": c_img.content_type, "source_url": c_img.url},
+                "new": {"file_name": s_file, "size": len(c_img.data), "sha256": c_img.sha256, "content_type": c_img.content_type, "source_url": c_img.url,
+                        "converted_from": c_img.converted_from},
                 "_data": c_img.data}])
         return self._run("attach_product_image", l_itemsIn, b_dryRunIn, plan, prepare)
 

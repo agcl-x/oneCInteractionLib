@@ -150,3 +150,51 @@ def test_star_allows_any_public_host_but_keeps_other_limits(net):
     net["queue"].append(Resp(body=b"<html></html>"))
     with pytest.raises(ValidationError, match="не схожий"):
         image_fetch.fetch_image("https://anything.example.org/a.png", "*")
+
+
+def _pil(fmt, mode="RGB", **kw):
+    from PIL import Image
+    b = io.BytesIO()
+    Image.new(mode, (8, 8), (200, 10, 10, 0) if mode == "RGBA" else (200, 10, 10)).save(b, fmt, **kw)
+    return b.getvalue()
+
+
+def test_bmp_is_kept_as_is(net):
+    from PIL import Image  # noqa: F401
+    bmp = _pil("BMP")
+    net["queue"].append(Resp(body=bmp, headers={"Content-Type": "image/bmp"}))
+    r = image_fetch.fetch_image("https://shop.example.com/a.bmp", HOSTS)
+    assert r.content_type == "image/bmp" and r.extension == ".bmp" and r.data == bmp and r.converted_from == ""
+
+
+def test_webp_without_transparency_becomes_jpeg(net):
+    net["queue"].append(Resp(body=_pil("WEBP"), headers={"Content-Type": "image/webp"}))
+    r = image_fetch.fetch_image("https://shop.example.com/a.webp", HOSTS)
+    assert (r.content_type, r.extension, r.converted_from) == ("image/jpeg", ".jpg", "image/webp") and r.data[:3] == b"\xff\xd8\xff"
+    assert image_fetch.sniff_type(r.data) == "image/jpeg" and len(r.sha256) == 64
+
+
+def test_webp_with_transparency_and_gif_become_png_or_jpeg(net):
+    net["queue"].append(Resp(body=_pil("WEBP", "RGBA", lossless=True), headers={"Content-Type": "image/webp"}))
+    assert image_fetch.fetch_image("https://shop.example.com/a.webp", HOSTS).content_type == "image/png"
+    net["queue"].append(Resp(body=_pil("GIF", "P"), headers={"Content-Type": "image/gif"}))
+    r = image_fetch.fetch_image("https://shop.example.com/a.gif", HOSTS)
+    assert r.converted_from == "image/gif" and r.extension in (".jpg", ".png")
+
+
+def test_broken_webp_and_missing_pillow_are_refused(net, monkeypatch):
+    net["queue"].append(Resp(body=b"RIFF\x00\x00\x00\x00WEBPgarbage", headers={"Content-Type": "image/webp"}))
+    with pytest.raises(ValidationError, match="конвертувати"):
+        image_fetch.fetch_image("https://shop.example.com/a.webp", HOSTS)
+    import sys
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    net["queue"].append(Resp(body=b"RIFF\x00\x00\x00\x00WEBPxxxx", headers={"Content-Type": "image/webp"}))
+    with pytest.raises(ValidationError, match="Pillow"):
+        image_fetch.fetch_image("https://shop.example.com/a.webp", HOSTS)
+
+
+def test_tiff_and_ico_are_refused(net):
+    for body in (b"II*\x00" + b"\x00" * 40, b"\x00\x00\x01\x00" + b"\x00" * 40):
+        net["queue"].append(Resp(body=body, headers={"Content-Type": "image/tiff"}))
+        with pytest.raises(ValidationError):
+            image_fetch.fetch_image("https://shop.example.com/a.tif", HOSTS)

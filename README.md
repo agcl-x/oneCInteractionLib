@@ -423,7 +423,7 @@ Downloads `url` on the machine that runs the library and writes it to `Спра�
 `Номенклатура.ОсновноеИзображение`. Downloading is **off until** `Connection.catalog_image_hosts` lists the allowed sites (a host and its subdomains; `*` = any public host, the other limits stay).
 Limits: https only (`catalog_image_allow_http`), default port, no credentials in the URL, every resolved address must be public and the connection goes to the
 checked address, redirects (max 3) are re-checked hop by hop, size `catalog_image_max_bytes` (15 MB), timeout `catalog_image_timeout` (15 s), and the bytes must be
-jpeg/png/webp/gif/bmp whatever the Content-Type says. A card that already has a main image is `skipped` (`has_main_image`) unless `replace: true`; the old
+jpeg/png/webp/gif/bmp whatever the Content-Type says. Only jpg, png and bmp are stored (what the 1C client opens): webp and gif (first frame) are converted to png (with transparency) or jpg, which needs Pillow (`pip install oneCInteraction[images]`); tiff, ico and the rest are refused. The row shows `converted_from`. A card that already has a main image is `skipped` (`has_main_image`) unless `replace: true`; the old
 picture stays in the storage. The dry run downloads too and reports `file_name`, `content_type`, `size`, `sha256`. Undo restores the previous main image and marks the new one
 for deletion. Cards in forbidden groups are `forbidden` and nothing is downloaded for them.
 

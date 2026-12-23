@@ -23,7 +23,8 @@ dependencies = [
 
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "ruff>=0.5"]
+dev = ["pytest>=7", "ruff>=0.5", "Pillow>=10"]
+images = ["Pillow>=10"]   # convert webp/gif to jpg/png for 1C (attach_product_image)
 
 [tool.setuptools_scm]
 

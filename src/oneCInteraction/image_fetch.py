@@ -8,7 +8,9 @@ The server fetches whatever URL it is given, so the rules are strict:
     goes to the address that was checked (no second DNS lookup, so no DNS rebinding);
   * redirects are followed by hand (at most MAX_REDIRECTS) and every hop passes the same checks;
   * the body is read with a hard size cap, the declared Content-Type must be an image (or a generic binary one) and the
-    bytes themselves must look like jpeg / png / webp / gif / bmp (the content, not the header, decides the type)."""
+    bytes themselves must look like jpeg / png / webp / gif / bmp (the content, not the header, decides the type).
+Only formats the 1C client can show are stored: jpeg, png, bmp. A webp or gif (first frame) is converted to png (when it has
+transparency) or jpeg with Pillow; without Pillow such a file is refused. tiff, ico and everything else are refused."""
 import hashlib
 import http.client
 import ipaddress
@@ -22,7 +24,9 @@ from .errors import ValidationError
 MAX_REDIRECTS = 3
 DEFAULT_MAX_BYTES = 15 * 1024 * 1024
 DEFAULT_TIMEOUT = 15
-EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}
+EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}   # what a server may send
+STORE_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "image/bmp": ".bmp"}                                      # what 1C accepts
+MAX_PIXELS = 50_000_000
 _GENERIC_TYPES = ("", "application/octet-stream", "binary/octet-stream", "application/x-octet-stream")
 
 
@@ -34,6 +38,7 @@ class FetchedImage:
     sha256: str
     url: str            # final URL after redirects
     file_name: str      # name taken from the URL path ('' when the path has none)
+    converted_from: str = ""    # original type when the file was converted (webp/gif -> jpeg/png)
 
 
 def sniff_type(b_dataIn: bytes) -> str:
@@ -49,6 +54,26 @@ def sniff_type(b_dataIn: bytes) -> str:
     if b_dataIn[:2] == b"BM" and len(b_dataIn) > 26:
         return "image/bmp"
     return ""
+
+
+def convert_for_1c(b_dataIn: bytes, s_typeIn: str):
+    """webp/gif (first frame) -> (bytes, 'image/png') when there is transparency, else (bytes, 'image/jpeg'). Needs Pillow."""
+    try:
+        from PIL import Image
+    except ImportError as e:
+        raise ValidationError(f"Формат {s_typeIn} 1С не відкриває, а для автоконвертації потрібна бібліотека Pillow (pip install Pillow). "
+                              f"Дозволено лише jpg, png, bmp.") from e
+    import io
+    try:
+        Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+        with Image.open(io.BytesIO(b_dataIn)) as c_img:
+            c_img.seek(0)
+            b_alpha = c_img.mode in ("RGBA", "LA", "PA") or (c_img.mode == "P" and "transparency" in c_img.info)
+            c_out, c_buf = c_img.convert("RGBA" if b_alpha else "RGB"), io.BytesIO()
+            c_out.save(c_buf, "PNG" if b_alpha else "JPEG", **({} if b_alpha else {"quality": 92}))
+    except Exception as e:  # noqa: BLE001  Pillow raises many kinds of errors on broken files
+        raise ValidationError(f"Не вдалося конвертувати {s_typeIn} у jpg/png: {e}") from e
+    return c_buf.getvalue(), ("image/png" if b_alpha else "image/jpeg")
 
 
 def normalize_hosts(c_hostsIn) -> tuple:
@@ -185,6 +210,12 @@ def fetch_image(s_urlIn: str, c_allowedHostsIn, n_maxBytesIn: int = DEFAULT_MAX_
         s_real = sniff_type(b_data)
         if not s_real:
             raise ValidationError("Вміст не схожий на зображення (підтримуються jpg, png, webp, gif, bmp).")
+        s_from = ""
+        if s_real not in STORE_EXTENSIONS:
+            s_from = s_real
+            b_data, s_real = convert_for_1c(b_data, s_from)
+            if len(b_data) > n_maxBytesIn:
+                raise ValidationError(f"Після конвертації файл завеликий (понад {n_maxBytesIn} байт).")
         s_name = unquote((c_parts.path or "").rsplit("/", 1)[-1])
-        return FetchedImage(b_data, s_real, EXTENSIONS[s_real], hashlib.sha256(b_data).hexdigest(), s_url, s_name)
+        return FetchedImage(b_data, s_real, STORE_EXTENSIONS[s_real], hashlib.sha256(b_data).hexdigest(), s_url, s_name, s_from)
     raise ValidationError(f"Забагато переспрямувань (більше {MAX_REDIRECTS}).")
