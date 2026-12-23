@@ -24,7 +24,7 @@ DEFAULT_FORBIDDEN_CODES = ("00000004525", "00000004661")
 VALUE_TYPES = ("list", "number", "string", "boolean")
 
 
-from .catalog_edit_base import (_Plan, _s, _view, _vkey, _vtext, _vview, variety_name)  # noqa: F401
+from .catalog_edit_base import _Plan, _s, _view, _vkey, _vtext, _vview, rename_in_name, variety_name  # noqa: F401
 
 
 class _Ctx:
@@ -650,11 +650,58 @@ class CatalogEditManager(CatalogMergeMixin):
                     return _Plan.refuse("error", "duplicate", f"У цієї властивості вже є значення '{v['name']}' (код {v['code']}).", **d_row)
             d_row["usage"] = self.gw.value_usage(d_v["uuid"], sorted(c_ctx.forbidden))
             d_old = d_v["name"]
+            l_ch = [{"kind": "attr", "type": "value", "uuid": d_v["uuid"], "field": "name", "old": d_old, "new": s_new, "code": d_v["code"], "name": d_old}]
+            l_ch += self._plan_variety_renames(c_ctx, d_v, d_old, s_new, d_row)
             if b_dryRunIn:
                 d_v["name"] = s_new
-            return _Plan("ok", d_rowIn=d_row, l_changesIn=[{"kind": "attr", "type": "value", "uuid": d_v["uuid"], "field": "name", "old": d_old, "new": s_new,
-                                                            "code": d_v["code"], "name": d_old}])
+            return _Plan("ok", d_rowIn=d_row, l_changesIn=l_ch)
         return self._run("rename_property_value", l_itemsIn, b_dryRunIn, plan)
+
+    def _plan_variety_renames(self, c_ctxIn: _Ctx, d_valueIn: dict, s_oldIn: str, s_newIn: str, d_rowIn: dict) -> list:
+        """Name changes for the varieties that carry the value: only the value's own text is replaced inside the name. Skipped (and
+        listed in the row): varieties of the forbidden groups, deleted or shared ones, hand-written names without the old text, and names
+        that would collide with another variety of the same product."""
+        l_users = self.gw.varieties_using_value(d_valueIn["uuid"])
+        d_skip = {"forbidden": 0, "deleted": 0, "shared_owner": 0, "manual_name": [], "ambiguous": [], "duplicate": []}
+        l_live = [v for v in l_users if not v["deleted"]]
+        d_skip["deleted"] = len(l_users) - len(l_live)
+        l_prod = [v for v in l_live if v["owner_is_product"]]
+        d_skip["shared_owner"] = len(l_live) - len(l_prod)
+        d_cards = self.gw.nodes_by_uuid("nomenclature", sorted({v["owner_uuid"] for v in l_prod}))
+        l_cand = []
+        for v in l_prod:
+            d_card = d_cards.get(v["owner_uuid"])
+            if d_card is None or c_ctxIn.in_forbidden(d_card):
+                d_skip["forbidden"] += 1
+            else:
+                l_cand.append((v, d_card))
+        d_names = self.gw.variety_names(sorted({v["owner_uuid"] for v, _ in l_cand}))
+        d_cur = {o: {x["uuid"]: x["name"] for x in l} for o, l in d_names.items()}
+        l_ren, l_ch = [], []
+        for v, d_card in sorted(l_cand, key=lambda t: (t[1]["code"], t[0]["uuid"])):
+            s_to, s_why = rename_in_name(v["name"], s_oldIn, s_newIn)
+            d_info = {"uuid": v["uuid"], "product_code": d_card["code"], "name": v["name"]}
+            if s_to is None:
+                d_skip["ambiguous" if s_why == "ambiguous" else "manual_name"].append(d_info)
+                continue
+            if s_to == v["name"]:
+                continue
+            d_same = d_cur.setdefault(v["owner_uuid"], {})
+            if any(u != v["uuid"] and norm(n) == norm(s_to) for u, n in d_same.items()):
+                d_skip["duplicate"].append({**d_info, "becomes": s_to})
+                continue
+            d_same[v["uuid"]] = s_to
+            l_ren.append({"uuid": v["uuid"], "product_code": d_card["code"], "was": v["name"], "becomes": s_to})
+            l_ch.append({"kind": "attr", "type": "variety", "uuid": v["uuid"], "field": "name", "old": v["name"], "new": s_to, "code": v["code"], "name": v["name"]})
+        n_skipped = d_skip["forbidden"] + d_skip["deleted"] + d_skip["shared_owner"] + sum(len(d_skip[k]) for k in ("manual_name", "ambiguous", "duplicate"))
+        n_cap = 300
+        d_out = {"to_rename": len(l_ren), "renames": l_ren[:n_cap], "skipped_total": n_skipped,
+                 "skipped": {k: (x if isinstance(x, int) else len(x)) for k, x in d_skip.items()},
+                 "skipped_list": {k: d_skip[k][:n_cap] for k in ("manual_name", "ambiguous", "duplicate")}}
+        if len(l_ren) > n_cap:
+            d_out["renames_truncated"] = True
+        d_rowIn["varieties"] = d_out
+        return l_ch
 
     # ======================================================================
     # property values of cards and varieties
@@ -785,7 +832,15 @@ class CatalogEditManager(CatalogMergeMixin):
         if not l_after:
             return _Plan.refuse("error", "empty_variety", "Варіація лишилась би без жодної властивості.", **d_rowIn), ""
         s_key = frozenset((p["prop_uuid"], _vkey(p["value"])) for p in l_after)
-        s_name = variety_name([(p["prop_uuid"], p["prop_name"], _vtext(p["value"])) for p in l_after], d_varIn["name"], l_before)
+        s_name = d_varIn["name"]
+        if c_oldIn is not None and c_newIn is not None:
+            s_try, s_why = rename_in_name(s_name, _vtext(c_oldIn), _vtext(c_newIn))
+            if s_try is not None:
+                s_name = s_try
+            else:
+                d_rowIn["name_note"] = ("Назва не змінена: старе значення '%s' %s." % (_vtext(c_oldIn), "зустрічається в ній кілька разів" if s_why == "ambiguous" else "відсутнє в назві (вписана вручну?)"))
+        else:
+            d_rowIn["name_note"] = "Назва не змінена: значення додається або знімається, а не замінюється."
         for u, o in d_sib.items():
             if u == d_varIn["uuid"]:
                 continue

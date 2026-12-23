@@ -2,6 +2,14 @@
 
 ## 2.1.0 (not released yet)
 
+### Changed: variety names follow property values
+`rename_property_value` now also renames the varieties that carry the value: only the value's own text is replaced inside the name (whole token, e.g.
+`Чорний, 140см` -> `Чорний, 140 см`). Not renamed, but listed in the row (`varieties.skipped`): varieties of forbidden groups, deleted or shared ones, hand-written
+names without the old text, ambiguous names and names that would collide with another variety of the same product (never merged). The dry run lists was -> becomes
+and the skipped counts; `undo_operation` restores the value and the names. `set_property_values` for a variety replaces the old value's text in its name the same
+way (`name_note` explains when the name is left alone: hand-written name, or a value added/removed instead of replaced).
+Varieties have no `Код` in 1C: queries no longer ask for it (the UUID stands in for the code in answers); a card's property value is written through the object's whole record set.
+
 ### Added: merging duplicates (`connection.catalog`, part 2)
 `find_references` (read only: documents, registers, prices, barcodes, attachments, stock, open orders), `merge_varieties` (two equal varieties of one product),
 `merge_products` (moves varieties, barcodes, prices, attachments; refuses on different prices, open orders, stock, variety name clash),

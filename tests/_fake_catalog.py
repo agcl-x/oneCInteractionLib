@@ -137,6 +137,13 @@ class FakeGateway:
                 out.append(d)
         return out
 
+    def varieties_using_value(self, value_uuid):
+        return [copy.deepcopy(self.nodes["variety"][o]) for (o, pr), v in self.reg.items()
+                if o in self.nodes["variety"] and isinstance(v, dict) and v["uuid"] == value_uuid]
+
+    def variety_names(self, owners):
+        return {u: [{"uuid": n["uuid"], "name": n["name"]} for n in self.nodes["variety"].values() if n["owner_uuid"] == u and not n["deleted"]] for u in owners}
+
     def value_usage(self, value_uuid, forbidden):
         if value_uuid in self.usage_override:
             return self.usage_override[value_uuid]
