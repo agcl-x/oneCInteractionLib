@@ -15,6 +15,7 @@ import time
 from . import image_fetch
 from ._normalize import norm
 from .catalog_journal import Journal
+from .catalog_merge import CatalogMergeMixin
 from .errors import NotFoundError, OneCError, ValidationError
 from .log import log_sys
 
@@ -23,68 +24,7 @@ DEFAULT_FORBIDDEN_CODES = ("00000004525", "00000004661")
 VALUE_TYPES = ("list", "number", "string", "boolean")
 
 
-def _s(c_in) -> str:
-    return str(c_in if c_in is not None else "").strip()
-
-
-def _view(d_nodeIn: dict) -> dict:
-    return {"code": d_nodeIn.get("code", ""), "name": d_nodeIn.get("name", ""), "uuid": d_nodeIn.get("uuid", "")}
-
-
-def _vkey(c_vIn):
-    """Comparable form of a property value (descriptor dict, scalar or None)."""
-    if c_vIn is None or c_vIn == "":
-        return None
-    if isinstance(c_vIn, dict):
-        return ("ref", c_vIn.get("uuid"))
-    if isinstance(c_vIn, bool):
-        return ("b", c_vIn)
-    if isinstance(c_vIn, (int, float)):
-        return ("n", float(c_vIn))
-    return ("s", norm(c_vIn))
-
-
-def _vtext(c_vIn) -> str:
-    if c_vIn is None:
-        return ""
-    if isinstance(c_vIn, dict):
-        return c_vIn.get("name", "")
-    if isinstance(c_vIn, bool):
-        return "Так" if c_vIn else "Ні"
-    if isinstance(c_vIn, float) and c_vIn == int(c_vIn):
-        return str(int(c_vIn))
-    return str(c_vIn)
-
-
-def _vview(c_vIn):
-    return {"code": c_vIn.get("code", ""), "uuid": c_vIn.get("uuid", ""), "name": c_vIn.get("name", "")} if isinstance(c_vIn, dict) else c_vIn
-
-
-def variety_name(l_pairsIn: list, s_oldNameIn: str = "", l_oldPairsIn: list = None) -> str:
-    """Name of a variety from [(property uuid, property name, value text)]. When the old name is exactly the old pairs
-    joined by ', ' in some order, that order is kept (changed values replaced in place, removed ones dropped, new ones
-    appended); otherwise the pairs are sorted by property name like `add_variety` does. Properties are told apart by
-    uuid because the base has several properties with the same name ('Розмір')."""
-    if l_oldPairsIn:
-        l_fmt = [f"{n}: {v}" for _, n, v in l_oldPairsIn]
-        l_pos = sorted((s_oldNameIn.find(s), i) for i, s in enumerate(l_fmt))
-        if all(p >= 0 for p, _ in l_pos) and ", ".join(l_fmt[i] for _, i in l_pos) == s_oldNameIn:
-            l_order = [l_oldPairsIn[i][0] for _, i in l_pos]
-            d_new = {u: (n, v) for u, n, v in l_pairsIn}
-            l_keep = [(n, v) for u in l_order if u in d_new for n, v in [d_new[u]]]
-            l_keep += [(n, v) for u, n, v in l_pairsIn if u not in l_order]
-            return ", ".join(f"{n}: {v}" for n, v in l_keep)
-    return ", ".join(f"{n}: {v}" for _, n, v in sorted(l_pairsIn, key=lambda t: norm(t[1])))
-
-
-class _Plan:
-    def __init__(self, s_statusIn="ok", s_reasonIn="", s_codeIn="", d_rowIn=None, l_changesIn=None):
-        self.status, self.reason, self.code = s_statusIn, s_reasonIn, s_codeIn
-        self.row, self.changes = d_rowIn or {}, l_changesIn or []
-
-    @staticmethod
-    def refuse(s_statusIn: str, s_codeIn: str, s_reasonIn: str, **kw):
-        return _Plan(s_statusIn, s_reasonIn, s_codeIn, kw)
+from .catalog_edit_base import (_Plan, _s, _view, _vkey, _vtext, _vview, variety_name)  # noqa: F401
 
 
 class _Ctx:
@@ -218,7 +158,7 @@ class _Ctx:
         self.owner_varieties.clear()
 
 
-class CatalogEditManager:
+class CatalogEditManager(CatalogMergeMixin):
     """`connection.catalog`: batch tools for editing the catalog. Every method returns a JSON-friendly dict
     {tool, dry_run, operation, database, summary, incomplete, warnings, results[...]}."""
 
@@ -278,7 +218,9 @@ class CatalogEditManager:
                 d_row.update(c_plan.row)
                 d_row.pop("_tool", None)
                 s_status = c_plan.status
-                if s_status == "ok":
+                if s_status == "info":
+                    s_status = "found"
+                elif s_status == "ok":
                     if b_dryRunIn:
                         s_status = "would_change"
                     else:
@@ -296,6 +238,10 @@ class CatalogEditManager:
         try:
             for ch in c_planIn.changes:
                 c_made = self._apply(ch)
+                if ch["kind"] == "check":
+                    continue
+                if ch["kind"] in ("doc", "regmove") and c_made:
+                    ch["new"] = {**ch["new"], **c_made}
                 if ch["kind"] == "create":
                     ch["new"], ch["code"] = c_made, c_made["code"]
                     d_rowIn["code"], d_rowIn["uuid"] = c_made["code"], c_made["uuid"]
@@ -334,8 +280,13 @@ class CatalogEditManager:
 
     def _apply(self, d_chIn: dict):
         k = d_chIn["kind"]
+        if k in ("doc", "regmove", "check"):
+            return self._apply_merge(d_chIn)
         if k == "attr":
-            self.gw.set_attr(d_chIn["type"], d_chIn["uuid"], d_chIn["field"], d_chIn["new"])
+            if d_chIn["field"] == "owner":
+                self.gw.set_owner(d_chIn["type"], d_chIn["uuid"], d_chIn["new"])
+            else:
+                self.gw.set_attr(d_chIn["type"], d_chIn["uuid"], d_chIn["field"], d_chIn["new"])
         elif k == "value":
             self.gw.set_object_value(d_chIn["type"], d_chIn["uuid"], d_chIn["prop_uuid"], d_chIn["new"])
         elif k == "assign":
@@ -367,6 +318,8 @@ class CatalogEditManager:
         if k == "image":
             self.gw.set_main_image(d_chIn["uuid"], d_chIn.get("old") or "")
             self.gw.set_attr("image", d_chIn["new"]["uuid"], "deletion_mark", True)
+        elif k in ("doc", "regmove", "check"):
+            self._revert_merge(d_chIn)
         elif k == "create":
             self.gw.set_attr(self._CREATE_KIND[d_chIn["type"]], d_chIn["new"]["uuid"], "deletion_mark", True)
         else:
@@ -515,14 +468,25 @@ class CatalogEditManager:
     # deletion mark
     # ======================================================================
     def set_deletion_mark(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
-        """items: [{object_type: 'group'|'property_value', code, value?: true|false (default true), expected_marked?: bool}].
-        A group is marked only when empty; a value only when no object uses it. Unmarking is always allowed."""
+        """items: [{object_type: 'group'|'property_value'|'product'|'variety', code (variety: its UUID), value?: true|false (default true), expected_marked?: bool}].
+        A group is marked only when empty, a value only when no object uses it, a card or variety only with zero stock. Unmarking is always allowed."""
         def plan(c_ctx, d):
             s_type, s_code = _s(d.get("object_type")).lower(), _s(d.get("code"))
             b_mark = bool(d.get("value", True))
-            if s_type in ("product", "variety"):
-                raise ValidationError("Позначка на видалення для карток і варіацій — частина 2 (потрібен нульовий залишок).")
-            if s_type == "group":
+            b_stock = False
+            if s_type == "product":
+                l_hit = [n for n in self.gw.nodes_by_codes("nomenclature", [s_code]).get(s_code, []) if not n.get("is_group")]
+                if len(l_hit) != 1:
+                    raise NotFoundError(f"Картку з кодом '{s_code}' не знайдено." if not l_hit else f"Код '{s_code}' неоднозначний.")
+                d_o, s_kind, b_stock = l_hit[0], "nomenclature", True
+                if c_ctx.in_forbidden(d_o):
+                    return _Plan.refuse("forbidden", "forbidden_group", "Картка лежить у забороненій групі.", object_type=s_type, code=d_o["code"], name=d_o["name"])
+            elif s_type == "variety":
+                d_o, s_kind, b_stock = c_ctx.variety(s_code), "variety", True       # for a variety `code` is its UUID
+                d_card = c_ctx.card_by_uuid(d_o["owner_uuid"]) if d_o["owner_is_product"] else None
+                if d_card is None or c_ctx.in_forbidden(d_card):
+                    return _Plan.refuse("forbidden", "forbidden_group", "Варіація належить забороненій групі або спільна.", object_type=s_type, code=d_o["code"], name=d_o["name"])
+            elif s_type == "group":
                 d_o = c_ctx.group(s_code)
                 s_kind = "nomenclature"
                 c_f = self._group_forbidden(c_ctx, d_o)
@@ -539,7 +503,7 @@ class CatalogEditManager:
                     raise ValidationError(f"Код значення '{s_code}' неоднозначний: вкажіть property_code.")
                 d_o, s_kind = l_hit[0], "value"
             else:
-                raise ValidationError("object_type: 'group' або 'property_value'.")
+                raise ValidationError("object_type: 'group', 'property_value', 'product' або 'variety'.")
             d_row = {"_tool": "set_deletion_mark", "object_type": s_type, "code": d_o["code"], "uuid": d_o["uuid"], "name": d_o["name"],
                      "marked_old": d_o["deleted"], "marked_new": b_mark}
             c_c = self._check_expected(d, "expected_marked", d_o["deleted"], lambda a, b: bool(a) == bool(b))
@@ -548,7 +512,12 @@ class CatalogEditManager:
                 return c_c
             if d_o["deleted"] == b_mark:
                 return _Plan("skipped", "Позначка вже має таке значення.", "unchanged", d_row)
-            if b_mark and s_kind == "nomenclature":
+            if b_mark and b_stock:
+                l_st = self.gw.stock_of(s_kind, d_o["uuid"])
+                if l_st:
+                    d_row["stock"] = [{"warehouse": r["warehouse"], "qty": r["qty"]} for r in l_st]
+                    return _Plan.refuse("error", "has_stock", "Позначити можна лише обʼєкт з нульовим залишком.", **d_row)
+            if b_mark and s_kind == "nomenclature" and not b_stock:
                 if self.gw.has_living_children(d_o["uuid"]):
                     return _Plan.refuse("error", "not_empty", "Група не порожня: у ній є картки або підгрупи (спершу позначайте підгрупи окремим викликом).", **d_row)
             if b_mark and s_kind == "value":
@@ -557,7 +526,7 @@ class CatalogEditManager:
                 if d_use["cards"] or d_use["varieties"] or d_use["other"]:
                     return _Plan.refuse("error", "in_use", f"Значенням користуються: картки {d_use['cards']}, варіації {d_use['varieties']}, інше {d_use['other']}.", **d_row)
             b_old = d_o["deleted"]
-            if b_dryRunIn and s_kind == "nomenclature":
+            if b_dryRunIn and s_kind == "nomenclature" and not b_stock:
                 d_o["deleted"] = b_mark
             return _Plan("ok", d_rowIn=d_row, l_changesIn=[{"kind": "attr", "type": s_kind, "uuid": d_o["uuid"], "field": "deletion_mark",
                                                             "old": b_old, "new": b_mark, "code": d_o["code"], "name": d_o["name"]}])
@@ -935,6 +904,13 @@ class CatalogEditManager:
             if d is None:
                 return "Створений об'єкт не знайдено."
             return "Об'єкт вже позначений на видалення." if d["deleted"] else ""
+        if k in ("doc", "regmove"):
+            return self._differs_merge(d_eIn)
+        if k == "attr" and d_eIn["field"] == "owner":
+            if d_eIn["type"] != "variety":
+                return ""
+            d = gw.nodes_by_uuid("variety", [d_eIn["uuid"]]).get(d_eIn["uuid"])
+            return "" if d and d["owner_uuid"] == d_eIn["new"] else "Після операції власника змінили."
         if k == "attr":
             d = gw.nodes_by_uuid(d_eIn["type"], [d_eIn["uuid"]]).get(d_eIn["uuid"])
             if d is None:

@@ -188,7 +188,7 @@ def test_deletion_mark_group_must_be_empty_and_is_reversible():
     conn, gw = make_catalog()
     r = conn.catalog.set_deletion_mark([{"object_type": "group", "code": "00000000002"}, {"object_type": "group", "code": "00000000003"},
                                         {"object_type": "group", "code": "00000004530"}, {"object_type": "product", "code": "00000010001"}], b_dryRunIn=False)
-    assert statuses(r) == ["error", "changed", "forbidden", "error"] and r["results"][0]["reason_code"] == "not_empty"
+    assert statuses(r) == ["error", "changed", "forbidden", "changed"] and r["results"][0]["reason_code"] == "not_empty"
     assert gw.nodes["nomenclature"]["g-empty"]["deleted"] is True
     r2 = conn.catalog.set_deletion_mark([{"object_type": "group", "code": "00000000003", "value": False, "expected_marked": True}], b_dryRunIn=False)
     assert statuses(r2) == ["changed"] and gw.nodes["nomenclature"]["g-empty"]["deleted"] is False

@@ -181,6 +181,14 @@ class Connection:
         self.catalog_time_budget = None
         self.catalog_property_assignments = {}      # {'card': 'assignment name', 'variety': '...'} for create_property
         self.catalog_assignment_register = {"name": "НазначенияСвойствОбъектов", "property": "Свойство", "object": "Объект"}
+        # Part 2 (merging duplicates): documents that move stock, as a mapping checked against the live metadata before use:
+        # {'document': name, 'table': tabular section, 'header': {field: key}, 'row': {field: key}}; keys: comment | product, from_variety,
+        # to_variety, to_product, qty, warehouse. 'stock_move' (card -> variety of another card) is left to the 1C developer.
+        self.catalog_documents = {
+            "char_correction": {"document": "КорректировкаСерийИХарактеристикТоваров", "table": "Товары", "header": {},
+                                "row": {"Номенклатура": "product", "ХарактеристикаНоменклатуры": "from_variety", "НоваяХарактеристикаНоменклатуры": "to_variety",
+                                        "Количество": "qty", "Склад": "warehouse"}},
+            "stock_move": None}
         # attach_product_image: only these hosts (and their subdomains) may be downloaded from; empty = downloading is off
         self.catalog_image_hosts = ()
         self.catalog_image_max_bytes = 8 * 1024 * 1024

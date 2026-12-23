@@ -2,6 +2,15 @@
 
 ## 2.1.0 (not released yet)
 
+### Added: merging duplicates (`connection.catalog`, part 2)
+`find_references` (read only: documents, registers, prices, barcodes, attachments, stock, open orders), `merge_varieties` (two equal varieties of one product),
+`merge_products` (moves varieties, barcodes, prices, attachments; refuses on different prices, open orders, stock, variety name clash),
+`move_stock_to_variety` (a posted document; the document is NOT chosen yet: `Connection.catalog_documents['stock_move']` is empty, a real run is refused),
+and `set_deletion_mark` now accepts `product` / `variety` (only with zero stock, never in forbidden groups). Every merge checks that the product's stock
+is the same before and after, otherwise the row is rolled back. Stock moves are done by posted documents (`catalog_documents['char_correction']`,
+fields checked against the live metadata); undo cancels them. Documents already written keep pointing at the old card/variety.
+Tested only on the in-memory gateway: the documents, register moves and order registers are unverified on a real base.
+
 ### Added: catalog editing (`connection.catalog`)
 Batch tools for migrating a catalog, all with `dry_run=True` by default (rows show was/will be), up to 200 rows per call, a status per row
 (`changed` / `would_change` / `skipped` / `conflict` / `forbidden` / `error`), an optional `expected_*` old value per row (`conflict` when the base differs),
