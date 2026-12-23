@@ -35,9 +35,10 @@ class CatalogMergeMixin:
         return {"kind": "doc", "type": s_docKeyIn, "field": "document", "old": None, "new": {"rows": l_rowsIn, "comment": s_commentIn}}
 
     # ---- find_references -----------------------------------------------------
-    def find_references(self, l_itemsIn: list) -> dict:
+    def find_references(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
         """Read only. items: [{object_type: 'product'|'variety', object_id: code | UUID}] -> where it is used: documents, registers, prices,
-        barcodes, attachments, stock per warehouse and open orders. Counts only; the rows are the documents' business."""
+        barcodes, attachments, stock per warehouse and open orders. Counts only; the rows are the documents' business.
+        b_dryRunIn is accepted for the common (items, dry_run) call shape of the batch tools and ignored: this tool never writes."""
         def prepare(c_ctx, l_it):
             l_codes = sorted({_s(d.get("object_id")) for d in l_it if _s(d.get("object_type")).lower() == "product"})
             for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
