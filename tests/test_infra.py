@@ -134,3 +134,36 @@ class SanitizeSelectHardeningTestCase(unittest.TestCase):
     def test_unclosed_literal_rejected(self):
         with self.assertRaises(ValidationError):
             sanitize_select('ВЫБРАТЬ "abc ИЗ Б', 5)
+
+
+def test_query_column_named_like_a_selection_method_is_read_by_index():
+    """`SELECT ... AS Количество` came back as '<bound method Количество of <COMObject ...>>' because the selection has a method of that name."""
+    from _fakes import FakeV8, make_conn
+
+    class Sel:
+        def __init__(self):
+            self.done = False
+
+        def Next(self):
+            r, self.done = not self.done, True
+            return r
+
+        def Количество(self):             # the method that shadowed the column
+            raise AssertionError("must not be read as a column")
+
+        def Get(self, i):
+            return [5.0, "Товар"][i]
+
+    class Res:
+        Columns = type("C", (), {"Count": lambda s: 2, "Get": lambda s, i: type("N", (), {"Name": ["Количество", "Name"][i]})()})()
+
+        def IsEmpty(self):
+            return False
+
+        def Select(self):
+            return Sel()
+
+    c = make_conn()
+    q = type("Q", (), {"Text": "", "SetParameter": lambda s, k, v: None, "Execute": lambda s: Res()})()
+    c.c_v8.NewObject = lambda name, *a: q
+    assert c.query_rows("SELECT 1") == [{"Количество": 5.0, "Name": "Товар"}]
