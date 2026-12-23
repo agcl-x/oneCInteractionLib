@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (image names)
+- Pictures get the running number as «Наименование» (1, 2, 3 …, the next free one among the card's files) instead of the file name; the file name stays in `ИмяФайла`. New tool `rename_product_images` numbers the files written earlier («1.png», «--2257»); journal and undo.
+
 ## Unreleased (move_stock_to_variety)
 - `move_stock_to_variety` is rewritten: items `{source_code, source_variety_uuid?, target_variety_uuid, warehouse_uuid?, qty?, comment?}`; each source variety goes to its own
   target variety, one posted document per pair «variety + warehouse»: `КомплектацияНоменклатуры`, ВидОперации «разукомплектация» (header = source, «Комплектующие» = one

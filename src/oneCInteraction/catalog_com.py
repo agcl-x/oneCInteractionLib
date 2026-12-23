@@ -326,6 +326,12 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
         c_obj.ВидДанных = getattr(c_mgr, self.IMAGE_KIND) if b_imageIn else c_mgr.EmptyRef()
         self.conn.com_write(c_obj, "зображення (вид даних)")
 
+    def set_image_title(self, s_imageUuidIn: str, s_titleIn: str) -> None:
+        """Наименование of a storage item (the «Описание изображения» column of the card's picture list)."""
+        c_obj = self.ref("image", s_imageUuidIn).GetObject()
+        c_obj.Наименование = s_titleIn
+        self.conn.com_write(c_obj, "зображення (найменування)")
+
     def main_image(self, s_cardUuidIn: str):
         """The card's main image as image_info, or None when there is none."""
         l_rows = self._q("SELECT ОсновноеИзображение AS imgRef FROM Справочник.Номенклатура WHERE Ссылка = &R", {"R": self.ref("nomenclature", s_cardUuidIn)}, 1)
@@ -382,13 +388,14 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
             except OSError:
                 pass
 
-    def create_image(self, s_cardUuidIn: str, s_fileNameIn: str, b_dataIn: bytes) -> dict:
-        """Stores the bytes as a new storage item owned by the card (not yet the main image)."""
+    def create_image(self, s_cardUuidIn: str, s_fileNameIn: str, b_dataIn: bytes, s_titleIn: str = "") -> dict:
+        """Stores the bytes as a new storage item owned by the card (not yet the main image). Наименование = s_titleIn (the running number
+        1C shows in the picture list; the file name when empty), ИмяФайла = s_fileNameIn."""
         import os
         import tempfile
         c_img = self.c_v8.Catalogs.ХранилищеДополнительнойИнформации.CreateItem()
         c_img.Объект = self.ref("nomenclature", s_cardUuidIn)
-        c_img.Наименование = s_fileNameIn
+        c_img.Наименование = s_titleIn or s_fileNameIn
         c_img.ИмяФайла = s_fileNameIn
         c_img.ВидДанных = getattr(self._image_kind_mgr(), self.IMAGE_KIND)
         n_fd, s_tmp = tempfile.mkstemp(suffix=os.path.splitext(s_fileNameIn)[1])
@@ -402,7 +409,7 @@ class ComGateway(MergeGatewayMixin, DocGatewayMixin, StockMoveGatewayMixin):
                 os.remove(s_tmp)
             except OSError:
                 pass
-        return {"uuid": uuid_of(self.c_v8, c_img.Ссылка), "name": s_fileNameIn, "file_name": s_fileNameIn, "owner_uuid": s_cardUuidIn, "deleted": False,
+        return {"uuid": uuid_of(self.c_v8, c_img.Ссылка), "name": s_titleIn or s_fileNameIn, "file_name": s_fileNameIn, "owner_uuid": s_cardUuidIn, "deleted": False,
                 "kind": self.IMAGE_KIND}
 
     def set_main_image(self, s_cardUuidIn: str, s_imageUuidIn: str) -> None:

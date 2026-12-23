@@ -319,8 +319,10 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             self.gw.set_image_kind(d_chIn["uuid"], d_chIn["new"] == self.gw.IMAGE_KIND)
         elif k == "image_storage":
             self.gw.convert_image_storage(d_chIn["uuid"], d_chIn["new"])
+        elif k == "image_title":
+            self.gw.set_image_title(d_chIn["uuid"], d_chIn["new"])
         elif k == "image":
-            d_img = self.gw.create_image(d_chIn["uuid"], d_chIn["new"]["file_name"], d_chIn["_data"])
+            d_img = self.gw.create_image(d_chIn["uuid"], d_chIn["new"]["file_name"], d_chIn["_data"], d_chIn["new"].get("title", ""))
             if d_chIn.get("set_main") is False:
                 return d_img
             try:
@@ -355,6 +357,8 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             self.gw.set_image_kind(d_chIn["uuid"], d_chIn.get("old") == self.gw.IMAGE_KIND)
         elif k == "image_storage":
             self.gw.convert_image_storage(d_chIn["uuid"], d_chIn["old"])
+        elif k == "image_title":
+            self.gw.set_image_title(d_chIn["uuid"], d_chIn["old"])
         elif k in ("docedit", "pair_check"):
             self._revert_replace(d_chIn)
         elif k in ("doc", "regmove", "check"):
@@ -1087,6 +1091,9 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             return "" if _vkey(c_cur) == _vkey(d_eIn["new"]) else f"Після операції значення змінили: зараз {_vview(c_cur)!r}."
         if k == "image_storage":
             return "" if gw.image_storage_type(d_eIn["uuid"])[0] == d_eIn["new"] else "Після операції вміст файла змінили."
+        if k == "image_title":
+            d_img = gw.image_info(d_eIn["uuid"])
+            return "Файл не знайдено." if d_img is None else ("" if d_img["name"] == d_eIn["new"] else "Після операції найменування файла змінили.")
         if k == "image_kind":
             d_img = gw.image_info(d_eIn["uuid"])
             return "Файл не знайдено." if d_img is None else ("" if d_img["kind"] == d_eIn["new"] else "Після операції вид даних файла змінили.")
@@ -1117,6 +1124,17 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
         s_stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", s_base) or s_codeIn
         return s_stem + c_imgIn.extension
 
+    @staticmethod
+    def _image_number(s_nameIn: str):
+        """The running number in a storage item's Наименование («3», or «3.png» written by earlier versions); None when it is not a number."""
+        m = re.fullmatch(r"(\d{1,6})(\.[A-Za-z0-9]{2,5})?", (s_nameIn or "").strip())
+        return int(m.group(1)) if m else None
+
+    def _next_image_number(self, s_cardUuidIn: str, d_usedIn: dict) -> int:
+        """Next free number among the card's living files (plus the ones planned earlier in this batch)."""
+        l_nums = [self._image_number(i["name"]) for i in self.gw.images_of([s_cardUuidIn]).get(s_cardUuidIn, [])]
+        return max([n for n in l_nums if n is not None] + [d_usedIn.get(s_cardUuidIn, 0)]) + 1
+
     def attach_product_image(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
         """items: [{code, url, name?, set_as_main?, replace?, expected_main_image?}]: downloads the picture from `url` (on the server, only from
         Connection.catalog_image_hosts, size and type limited) and stores it in the card's additional-information storage as its
@@ -1124,7 +1142,7 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
         old picture stays in the storage, only the main reference changes; undo restores it). expected_main_image = UUID of the
         current main image ('' = none). set_as_main=false only adds the file to the card's storage and leaves the main image alone
         (replace and expected_main_image do not apply then; undo marks the file for deletion). The dry run downloads too, so it reports size, type and hash of what would be stored."""
-        d_errors, l_last, d_virtual = {}, [None, None], {}      # only the last picture is kept in memory (a batch can hold 200 files)
+        d_errors, l_last, d_virtual, d_numbers = {}, [None, None], {}, {}      # only the last picture is kept in memory (a batch can hold 200 files)
 
         def prepare(c_ctx, l_it):
             l_codes = sorted({_s(d.get("code")) for d in l_it if _s(d.get("code"))})
@@ -1168,15 +1186,17 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
                     raise
             c_img = l_last[1]
             s_file = self._image_file_name(d, c_img, d_c["code"])
-            d_row.update(file_name=s_file, content_type=c_img.content_type, size=len(c_img.data), sha256=c_img.sha256)
+            n_num = self._next_image_number(d_c["uuid"], d_numbers)
+            d_numbers[d_c["uuid"]] = n_num
+            d_row.update(file_name=s_file, title=str(n_num), content_type=c_img.content_type, size=len(c_img.data), sha256=c_img.sha256)
             if c_img.converted_from:
                 d_row["converted_from"] = c_img.converted_from
             if b_dryRunIn and b_main:
-                d_virtual[d_c["uuid"]] = {"uuid": "virtual:" + d_c["uuid"], "name": s_file, "deleted": False}
+                d_virtual[d_c["uuid"]] = {"uuid": "virtual:" + d_c["uuid"], "name": str(n_num), "deleted": False}
             return _Plan("ok", d_rowIn=d_row, l_changesIn=[{
                 "kind": "image", "type": "nomenclature", "uuid": d_c["uuid"], "field": "main_image" if b_main else "add_image", "set_main": b_main,
                 "code": d_c["code"], "name": d_c["name"], "old": d_main["uuid"] if d_main else "",
-                "new": {"file_name": s_file, "size": len(c_img.data), "sha256": c_img.sha256, "content_type": c_img.content_type, "source_url": c_img.url,
+                "new": {"file_name": s_file, "title": str(n_num), "size": len(c_img.data), "sha256": c_img.sha256, "content_type": c_img.content_type, "source_url": c_img.url,
                         "converted_from": c_img.converted_from},
                 "_data": c_img.data}])
         return self._run("attach_product_image", l_itemsIn, b_dryRunIn, plan, prepare)
@@ -1253,6 +1273,39 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
                 return _Plan("skipped", "Усі файли картки вже в порядку (або у форматі, який 1С не відкриває).", "nothing_to_fix", d_row)
             return _Plan("ok", d_rowIn=d_row, l_changesIn=l_changes)
         return self._run("fix_product_images", l_itemsIn, b_dryRunIn, plan, prepare)
+
+    def rename_product_images(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
+        """items: [{code}]: gives the card's pictures the running numbers 1, 2, 3 … as «Наименование» (what 1C shows as «Описание изображения»).
+        Files whose name is already a plain number stay; the others (named «1.png», «--2257», …) get the next free numbers, oldest first.
+        The file name itself and the content are not touched. Journal and undo restore the old names."""
+        def prepare(c_ctx, l_it):
+            l_codes = sorted({_s(d.get("code")) for d in l_it if _s(d.get("code"))})
+            for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
+                c_ctx.cards[s_c] = [n for n in l_n if not n.get("is_group")] or l_n
+
+        def plan(c_ctx, d):
+            d_c = c_ctx.card(_s(d.get("code")))
+            if d_c.get("is_group"):
+                raise ValidationError(f"'{d_c['code']}' — це група, а не картка.")
+            d_row = {"_tool": "rename_product_images", "code": d_c["code"], "uuid": d_c["uuid"], "product": d_c["name"]}
+            if c_ctx.in_forbidden(d_c):
+                return _Plan.refuse("forbidden", "forbidden_group", "Картка лежить у забороненій групі.", **d_row)
+            l_all = [i for i in self.gw.images_of([d_c["uuid"]]).get(d_c["uuid"], []) if i["file_name"].lower().endswith(self._1C_IMAGE_EXT)]
+            l_keep = [i for i in l_all if i["name"].strip().isdigit()]
+            n_next = max([self._image_number(i["name"]) for i in l_keep] + [0])
+            l_changes, l_files = [], []
+            for i in l_all:
+                if i in l_keep:
+                    continue
+                n_next += 1
+                l_changes.append({"kind": "image_title", "type": "image", "uuid": i["uuid"], "field": "title", "code": d_c["code"], "name": i["file_name"],
+                                  "old": i["name"], "new": str(n_next)})
+                l_files.append({"file": i["file_name"], "uuid": i["uuid"], "old": i["name"], "new": str(n_next)})
+            d_row["files"] = l_files
+            if not l_changes:
+                return _Plan("skipped", "Усі файли картки вже мають номери.", "nothing_to_rename", d_row)
+            return _Plan("ok", d_rowIn=d_row, l_changesIn=l_changes)
+        return self._run("rename_product_images", l_itemsIn, b_dryRunIn, plan, prepare)
 
     def set_main_product_image(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
         """items: [{code, image_uuid, expected_main_image?}]: makes one of the card's existing pictures (list_product_images) its main image.

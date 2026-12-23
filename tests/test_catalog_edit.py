@@ -790,3 +790,32 @@ def test_set_main_refuses_binary_storage_and_list_can_show_storage_type(img_conn
     imgs = {i["uuid"]: i for i in conn.catalog.list_product_images(["00000010003"], True)["cards"][0]["images"]}
     assert imgs["img-b"]["storage_type"] == "binary" and imgs["img-old"]["storage_type"] == "picture"
     assert "storage_type" not in conn.catalog.list_product_images(["00000010003"])["cards"][0]["images"][0]
+
+
+def test_attach_image_title_is_next_free_number_and_file_name_keeps_extension(img_conn):
+    conn, gw, _ = img_conn
+    for u, n in (("i1", "1"), ("i2", "--2257"), ("i3", "3.png")):
+        gw.nodes["image"][u] = {"uuid": u, "name": n, "file_name": n + ".jpg", "owner_uuid": "p1", "deleted": False, "kind": "Изображение"}
+    gw.nodes["image"]["i9"] = {"uuid": "i9", "name": "9", "file_name": "9.jpg", "owner_uuid": "p1", "deleted": True, "kind": "Изображение"}    # deleted: ignored
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/a/front.png", "set_as_main": False}], b_dryRunIn=False)
+    n = gw.nodes["image"][r["results"][0]["image_uuid"]]
+    assert n["name"] == "4" and n["file_name"] == "front.png"
+
+
+def test_attach_image_first_file_is_number_one(img_conn):
+    conn, gw, _ = img_conn
+    r = conn.catalog.attach_product_image([{"code": "00000010001", "url": "https://shop.example.com/a/front.png"}])
+    assert r["results"][0]["title"] == "1"
+
+
+def test_rename_product_images_numbers_the_rest_and_undo_restores(img_conn):
+    conn, gw, _ = img_conn
+    for u, n, f in (("i1", "1", "a.jpg"), ("i2", "1.png", "1.png"), ("i3", "--2257", "b.jpg"), ("i4", "doc", "x.pdf")):
+        gw.nodes["image"][u] = {"uuid": u, "name": n, "file_name": f, "owner_uuid": "p1", "deleted": False, "kind": "Изображение"}
+    r = conn.catalog.rename_product_images([{"code": "00000010001"}])
+    assert statuses(r) == ["would_change"] and [(f["old"], f["new"]) for f in r["results"][0]["files"]] == [("1.png", "2"), ("--2257", "3")] and gw.writes == []
+    assert statuses(conn.catalog.rename_product_images([{"code": "00000010001"}], b_dryRunIn=False)) == ["changed"]
+    assert [gw.nodes["image"][u]["name"] for u in ("i1", "i2", "i3", "i4")] == ["1", "2", "3", "doc"]
+    assert statuses(conn.catalog.rename_product_images([{"code": "00000010001"}], b_dryRunIn=False)) == ["skipped"]
+    assert statuses(conn.catalog.undo_operation(1, b_dryRunIn=False)) == ["changed", "changed"]
+    assert [gw.nodes["image"][u]["name"] for u in ("i1", "i2", "i3")] == ["1", "1.png", "--2257"]
