@@ -277,6 +277,15 @@ class DocumentsManager:
                           "name": str(self.c_v8.String(c_nom)), "article": s_art or s_code, "characteristic": s_char})
         return l_out
 
+    def _price_type(self, c_planIn, s_nameIn: str):
+        """Price type by name (ТипыЦенНоменклатуры); an unknown name is an error (the list is in get_catalog('price_types'))."""
+        c_ref = self.c_connection.first_ref("SELECT TOP 1 Ссылка AS Ref FROM Справочник.ТипыЦенНоменклатуры WHERE Наименование = &N", {"N": s_nameIn})
+        if c_ref is None:
+            c_planIn.l_errors.append(f"Тип цін '{s_nameIn}' не знайдено (див. get_catalog('price_types')).")
+            return None
+        c_planIn.d_fields["price_type"] = s_nameIn
+        return c_ref
+
     @staticmethod
     def _set_first(c_docIn, l_attrsIn: tuple, c_valueIn) -> bool:
         """Sets the first attribute that this document type has (configurations differ); False when none exists."""
@@ -328,7 +337,8 @@ class DocumentsManager:
 
     # ---- sales-like documents (realization / invoice) and receipt ------
     def _create_goods_document(self, s_docNameIn: str, s_whatIn: str, s_partyCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list,
-                               b_dryRunIn: bool, b_postIn: bool, b_supplierIn: bool, dt_dateIn, d_headerIn: dict = None) -> structures.WriteResult:
+                               b_dryRunIn: bool, b_postIn: bool, b_supplierIn: bool, dt_dateIn, d_headerIn: dict = None,
+                               s_priceTypeIn: str = "") -> structures.WriteResult:
         self.c_connection.guard_write(b_dryRunIn)
         c_plan = structures.WriteResult(f"create_{s_docNameIn}", b_dryRunIn)
         with self.c_connection.lock:
@@ -340,7 +350,9 @@ class DocumentsManager:
             c_wh = self._warehouse(c_plan, s_warehouseCodeIn)
             c_org = self._org(c_plan)
             c_ptype = None
-            if c_contract is not None and not b_supplierIn:
+            if s_priceTypeIn and not b_supplierIn:
+                c_ptype = self._price_type(c_plan, s_priceTypeIn)
+            elif c_contract is not None and not b_supplierIn:
                 c_ptype = c_contract.ТипЦен
             l_rows = self._items(c_plan, l_itemsIn, c_wh, c_ptype, dt_date, b_priceRequiredIn=b_supplierIn, b_discountOkIn=not b_supplierIn)
             c_plan.d_fields.update({"counteragent": s_partyCodeIn, "warehouse": s_warehouseCodeIn, "date": dt_date.isoformat(),
@@ -368,7 +380,10 @@ class DocumentsManager:
                 if (d_headerIn or {}).get("incoming_number"):
                     self._set_first(c_doc, ("НомерВходящегоДокумента",), d_headerIn["incoming_number"])
             else:
-                c_doc.Склад = c_wh
+                if s_docNameIn == "ЗаказПокупателя":
+                    self._set_first(c_doc, ("СкладГруппа", "Склад"), c_wh)
+                else:
+                    c_doc.Склад = c_wh
                 if c_ptype is not None and not c_ptype.IsEmpty():
                     c_doc.ТипЦен = c_ptype
             n_total = 0.0
@@ -389,9 +404,10 @@ class DocumentsManager:
 
     def create_realization(self, s_customerCodeIn: str = "", s_warehouseCodeIn: str = "", l_itemsIn: list = None,
                            s_orderCodeIn: str = "", b_dryRunIn: bool = False, b_postIn: bool = False, dt_dateIn: datetime = None,
-                           s_commentIn: str = "") -> structures.WriteResult:
+                           s_commentIn: str = "", s_priceTypeIn: str = "") -> structures.WriteResult:
         """Realization (РеализацияТоваровУслуг). With s_orderCodeIn it is created from that order (customer/warehouse/items come
-        from the order); otherwise directly from l_itemsIn = [{article|code, characteristic, quantity, price?, discount?}]."""
+        from the order); otherwise directly from l_itemsIn = [{article|code, characteristic, quantity, price?, discount?}].
+        s_priceTypeIn (name, e.g. "Розничная") overrides the contract's price type; ignored with an order."""
         if s_orderCodeIn:
             self.c_connection.guard_write(b_dryRunIn)
             c_plan = structures.WriteResult("create_realization_from_order", b_dryRunIn, d_fields={"order": s_orderCodeIn})
@@ -411,13 +427,23 @@ class DocumentsManager:
                 c_plan.l_warnings.append(d_res["warning"])
             return c_plan
         return self._create_goods_document("РеализацияТоваровУслуг", "Реалізацію", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
-                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None)
+                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None, s_priceTypeIn)
 
     def create_invoice(self, s_customerCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
-                       b_postIn: bool = False, dt_dateIn: datetime = None, s_commentIn: str = "") -> structures.WriteResult:
-        """Invoice for payment (СчетНаОплатуПокупателю) without an order. Items as in create_realization."""
+                       b_postIn: bool = False, dt_dateIn: datetime = None, s_commentIn: str = "",
+                       s_priceTypeIn: str = "") -> structures.WriteResult:
+        """Invoice for payment (СчетНаОплатуПокупателю) without an order. Items and s_priceTypeIn as in create_realization."""
         return self._create_goods_document("СчетНаОплатуПокупателю", "Рахунок на оплату", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
-                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None)
+                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None, s_priceTypeIn)
+
+    def create_customer_order(self, s_customerCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
+                              b_postIn: bool = False, dt_dateIn: datetime = None, s_commentIn: str = "",
+                              s_priceTypeIn: str = "") -> structures.WriteResult:
+        """Customer order (ЗаказПокупателя), unposted by default. Items [{article|code, characteristic?, quantity, price?, discount?}]:
+        a missing price comes from the price type (s_priceTypeIn by name, else the contract's). Products are looked up, never created;
+        a customer without a contract gets one (real run). Unlike create_sales_order it needs no Order object and has a full dry run."""
+        return self._create_goods_document("ЗаказПокупателя", "Замовлення покупця", s_customerCodeIn, s_warehouseCodeIn, l_itemsIn,
+                                           b_dryRunIn, b_postIn, False, dt_dateIn, {"comment": s_commentIn} if s_commentIn else None, s_priceTypeIn)
 
     def create_receipt(self, s_supplierCodeIn: str, s_warehouseCodeIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
                        b_postIn: bool = False, s_incomingNumberIn: str = "", dt_dateIn: datetime = None, s_commentIn: str = "") -> structures.WriteResult:

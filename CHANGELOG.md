@@ -2,6 +2,12 @@
 
 ## 2.1.0 (not released yet)
 
+### Added: `documents.create_customer_order`
+«Заказ покупателя» without an `Order` object: `create_customer_order(customer, warehouse, items, dry_run, post, date, comment, price_type)`. Items
+`[{article|code, characteristic?, quantity, price?, discount?}]`, unposted by default, full dry run (resolved products, prices, low stock as a warning).
+New `price_type` (name, e.g. "Розничная") on `create_customer_order`, `create_invoice` and `create_realization` (without an order) overrides the contract's
+price type; an unknown name is a validation error.
+
 ### Added: `refresh_variety_names`
 Brings a variety's name in line with its current values without touching the values (`items: [{variety_uuid, expected_name?}]`). Only a stale part of the name
 (split by `, `) is replaced, and only when exactly one part is unknown and exactly one value is missing. Skipped with a reason: `unchanged`, `manual_name`
