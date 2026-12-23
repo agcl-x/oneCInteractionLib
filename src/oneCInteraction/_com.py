@@ -34,6 +34,30 @@ def com_date(dt_in: datetime) -> datetime:
     return dt_in.replace(tzinfo=timezone.utc)
 
 
+def type_of(c_v8, c_valIn):
+    """1C type of a value. Through the COM connector the global function is not always exposed as `TypeOf`, so the Russian name is tried too.
+    Raises AttributeError when neither exists (callers must have a fallback)."""
+    for s_name in ("TypeOf", "ТипЗнч"):
+        try:
+            f = getattr(c_v8, s_name)
+        except Exception:  # noqa: BLE001  a COM dispatch raises com_error / AttributeError for an unknown name
+            continue
+        return f(c_valIn)
+    raise AttributeError("У COM-з'єднанні немає ні TypeOf, ні ТипЗнч.")
+
+
+def has_member(c_objIn, *l_namesIn) -> list:
+    """Names (of those given) that the COM object exposes; nothing is called, only looked up."""
+    l_hit = []
+    for s_name in l_namesIn:
+        try:
+            getattr(c_objIn, s_name)
+            l_hit.append(s_name)
+        except Exception:  # noqa: BLE001
+            pass
+    return l_hit
+
+
 def to_simple(c_v8, c_valIn):
     """Converts a value returned by 1C into a JSON-serialisable one (str/int/float/bool/ISO date/None)."""
     if c_valIn is None or isinstance(c_valIn, (bool, int, float, str)):
