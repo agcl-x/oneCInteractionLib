@@ -197,6 +197,7 @@ class Connection:
         self.catalog_image_max_bytes = 15 * 1024 * 1024
         self.catalog_image_timeout = 15
         self.catalog_image_allow_http = False
+        self.catalog_image_storage = "picture"      # what is put into Хранилище: "picture" (Картинка, as the 1C card form expects) or "binary" (ДвоичныеДанные)
         self._catalog_journal = None
 
         # Managers (Composition)

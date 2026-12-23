@@ -317,6 +317,8 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             self.gw.set_main_image(d_chIn["uuid"], d_chIn["new"])
         elif k == "image_kind":
             self.gw.set_image_kind(d_chIn["uuid"], d_chIn["new"] == self.gw.IMAGE_KIND)
+        elif k == "image_storage":
+            self.gw.convert_image_storage(d_chIn["uuid"], d_chIn["new"])
         elif k == "image":
             d_img = self.gw.create_image(d_chIn["uuid"], d_chIn["new"]["file_name"], d_chIn["_data"])
             if d_chIn.get("set_main") is False:
@@ -351,6 +353,8 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             self.gw.set_main_image(d_chIn["uuid"], d_chIn.get("old") or "")
         elif k == "image_kind":
             self.gw.set_image_kind(d_chIn["uuid"], d_chIn.get("old") == self.gw.IMAGE_KIND)
+        elif k == "image_storage":
+            self.gw.convert_image_storage(d_chIn["uuid"], d_chIn["old"])
         elif k in ("docedit", "pair_check"):
             self._revert_replace(d_chIn)
         elif k in ("doc", "regmove", "check"):
@@ -1081,6 +1085,8 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             l_p = gw.object_props(d_eIn["type"], [d_eIn["uuid"]]).get(d_eIn["uuid"], [])
             c_cur = next((p["value"] for p in l_p if p["prop_uuid"] == d_eIn["prop_uuid"]), None)
             return "" if _vkey(c_cur) == _vkey(d_eIn["new"]) else f"Після операції значення змінили: зараз {_vview(c_cur)!r}."
+        if k == "image_storage":
+            return "" if gw.image_storage_type(d_eIn["uuid"])[0] == d_eIn["new"] else "Після операції вміст файла змінили."
         if k == "image_kind":
             d_img = gw.image_info(d_eIn["uuid"])
             return "Файл не знайдено." if d_img is None else ("" if d_img["kind"] == d_eIn["new"] else "Після операції вид даних файла змінили.")
@@ -1177,9 +1183,10 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
 
     _1C_IMAGE_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".dib", ".rle", ".wmf", ".emf")
 
-    def list_product_images(self, l_codesIn: list) -> dict:
+    def list_product_images(self, l_codesIn: list, b_checkStorageIn: bool = False) -> dict:
         """Read only. Pictures of cards by code (up to MAX_BATCH): {'cards': [{code, name, uuid, forbidden, main_image, images: [{uuid, name,
-        file_name, is_main, opens_in_1c}]}], 'not_found': [codes]}. Use the uuid with set_main_product_image."""
+        file_name, is_main, opens_in_1c}]}], 'not_found': [codes]}. Use the uuid with set_main_product_image. b_checkStorageIn=True also reads
+        what each file holds (storage_type: picture | binary | empty | unknown, storage_type_raw: the 1C type name): slower, it loads the files."""
         if not isinstance(l_codesIn, (list, tuple)) or not l_codesIn:
             raise ValidationError("codes має бути непорожнім списком.")
         if len(l_codesIn) > MAX_BATCH:
@@ -1201,11 +1208,15 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
                 l_cards.append({"code": d_c["code"], "name": d_c["name"], "uuid": d_c["uuid"], "forbidden": c_ctx.in_forbidden(d_c), "main_image": s_main or None,
                                 "images": [{**i, "is_main": i["uuid"] == s_main, "opens_in_1c": i["file_name"].lower().endswith(self._1C_IMAGE_EXT) and i.get("kind", "Изображение") != ""}
                                            for i in d_imgs.get(d_c["uuid"], [])]})
+                if b_checkStorageIn:
+                    for i in l_cards[-1]["images"]:
+                        i["storage_type"], i["storage_type_raw"] = self.gw.image_storage_type(i["uuid"])
         return {"cards": l_cards, "not_found": l_missing}
 
     def fix_product_images(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
-        """items: [{code}]: for the card's pictures with an empty ВидДанных (written by earlier versions) sets «Изображение», so the 1C card form
-        opens again. Pictures that already have a kind, are marked for deletion or are in a format 1C does not open are not touched."""
+        """items: [{code}]: repairs the card's pictures written by earlier versions so the 1C card form opens again («Невідповідність типів»):
+        sets the data kind «Изображение» where it is empty and rewrites the stored value as Картинка where it is ДвоичныеДанные. Pictures that are
+        fine, marked for deletion or in a format 1C does not open are not touched."""
         def prepare(c_ctx, l_it):
             l_codes = sorted({_s(d.get("code")) for d in l_it if _s(d.get("code"))})
             for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
@@ -1218,15 +1229,29 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
             d_row = {"_tool": "fix_product_images", "code": d_c["code"], "uuid": d_c["uuid"], "product": d_c["name"]}
             if c_ctx.in_forbidden(d_c):
                 return _Plan.refuse("forbidden", "forbidden_group", "Картка лежить у забороненій групі.", **d_row)
-            l_bad = [i for i in self.gw.images_of([d_c["uuid"]]).get(d_c["uuid"], []) if i.get("kind", "") == ""]
-            l_ok = [i for i in l_bad if i["file_name"].lower().endswith(self._1C_IMAGE_EXT)]
-            d_row["files"] = [i["file_name"] for i in l_ok]
-            if len(l_ok) < len(l_bad):
-                d_row["skipped_files"] = [i["file_name"] for i in l_bad if i not in l_ok]
-            if not l_ok:
-                return _Plan("skipped", "Немає файлів із порожнім видом даних у форматі, який відкриває 1С.", "nothing_to_fix", d_row)
-            return _Plan("ok", d_rowIn=d_row, l_changesIn=[{"kind": "image_kind", "type": "image", "uuid": i["uuid"], "field": "kind", "code": d_c["code"],
-                                                            "name": i["file_name"], "old": "", "new": self.gw.IMAGE_KIND} for i in l_ok])
+            l_all = self.gw.images_of([d_c["uuid"]]).get(d_c["uuid"], [])
+            l_changes, l_files, l_skipped = [], [], []
+            for i in l_all:
+                if not i["file_name"].lower().endswith(self._1C_IMAGE_EXT):
+                    if i.get("kind", "") == "":
+                        l_skipped.append(i["file_name"])
+                    continue
+                s_store = self.gw.image_storage_type(i["uuid"])[0]
+                b_kind, b_store = i.get("kind", "") == "", s_store == "binary"
+                if b_kind:
+                    l_changes.append({"kind": "image_kind", "type": "image", "uuid": i["uuid"], "field": "kind", "code": d_c["code"], "name": i["file_name"],
+                                      "old": "", "new": self.gw.IMAGE_KIND})
+                if b_store:
+                    l_changes.append({"kind": "image_storage", "type": "image", "uuid": i["uuid"], "field": "storage", "code": d_c["code"], "name": i["file_name"],
+                                      "old": "binary", "new": "picture"})
+                if b_kind or b_store:
+                    l_files.append({"file": i["file_name"], "uuid": i["uuid"], "kind_empty": b_kind, "storage": s_store})
+            d_row["files"] = l_files
+            if l_skipped:
+                d_row["skipped_files"] = l_skipped
+            if not l_changes:
+                return _Plan("skipped", "Усі файли картки вже в порядку (або у форматі, який 1С не відкриває).", "nothing_to_fix", d_row)
+            return _Plan("ok", d_rowIn=d_row, l_changesIn=l_changes)
         return self._run("fix_product_images", l_itemsIn, b_dryRunIn, plan, prepare)
 
     def set_main_product_image(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
@@ -1272,6 +1297,9 @@ class CatalogEditManager(CatalogMergeMixin, CatalogReplaceMixin):
                                     "Додайте його заново через attach_product_image.", **d_row)
             if d_img.get("kind", "Изображение") == "":
                 return _Plan.refuse("error", "image_kind_empty", "У файла не заповнений вид даних («Изображение»): 1С не покаже картку. "
+                                    "Спершу виправте його через fix_product_images.", **d_row)
+            if self.gw.image_storage_type(s_img)[0] == "binary":
+                return _Plan.refuse("error", "image_storage_binary", "Файл збережений як ДвоичныеДанные, а форма картки очікує Картинка: 1С не відкриє картку. "
                                     "Спершу виправте його через fix_product_images.", **d_row)
             if s_cur == s_img:
                 return _Plan("skipped", "Це зображення вже основне.", "already_main", d_row)
