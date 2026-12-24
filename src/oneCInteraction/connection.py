@@ -516,15 +516,24 @@ class Connection:
         try:
             c_objIn.Write() if c_modeIn is None else c_objIn.Write(c_modeIn)
         except Exception as e:
-            if self.b_write_load_fallback and self._write_in_load_mode(c_objIn, c_modeIn):
-                return
+            # the reason of the FIRST attempt is the one that matters: read it before any retry can replace the message queue
             s_why = format_com_error(e, self.s_prog_id)
-            l_msgs = self._take_user_messages()
-            if not l_msgs:
-                l_msgs = self._filling_messages(c_objIn)
+            l_msgs = self._take_user_messages() or self._filling_messages(c_objIn)
             if l_msgs:
                 s_why += " | Повідомлення 1С: " + "; ".join(m for m in l_msgs if m not in s_why)
+            if self.b_write_load_fallback and self._load_mode_allowed(c_objIn, c_modeIn) and self._write_in_load_mode(c_objIn, c_modeIn):
+                return
             raise OneCError(f"Не вдалося записати {s_whatIn}: {s_why}") from e
+
+    def _load_mode_allowed(self, c_objIn, c_modeIn) -> bool:
+        """The data-exchange load mode only fits a plain write: posting (and undoing it) is forbidden in that mode, and the retry would
+        hide the real error. Allowed: no mode, or exactly DocumentWriteMode.Write."""
+        if c_modeIn is None:
+            return True
+        try:
+            return bool(c_modeIn == self.c_v8.DocumentWriteMode.Write)
+        except Exception:
+            return False
 
     def _take_user_messages(self) -> list:
         """Messages that 1C code put in the user message queue (Сообщить in posting handlers: the real reason of a refused posting);
@@ -563,6 +572,10 @@ class Connection:
             return True
         except Exception as e:
             log_sys(f"Load-mode write fallback failed too: {format_com_error(e, self.s_prog_id)}", 1)
+            try:
+                c_objIn.ОбменДанными.Загрузка = False          # the object must not stay in load mode for the caller's next write
+            except Exception:
+                pass
             return False
 
     def health_check(self, b_reconnectIn: bool = True) -> dict:

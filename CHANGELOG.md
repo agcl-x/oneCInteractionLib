@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (no load-mode retry for posting)
+- `com_write`: the load-mode fallback (`ONEC_WRITE_LOAD_FALLBACK`) is used only for a plain write; posting/undo-posting is never retried in load mode (1C forbids it there and the retry hid the real error). The error of the FIRST attempt (with 1C's messages) is always the one reported; a failed fallback resets `ОбменДанными.Загрузка`.
+
 ## Unreleased (posting reasons)
 - A refused write/posting now carries 1C's own messages (the user message queue, else the filling check) in the error: «… | Повідомлення 1С: …».
 - Price documents copy `СпособРасчетаЦены` and `ПроцентСкидкиНаценки` of the price type into each row (as the 1C form does; posted documents have them) and fill `Информация`.
