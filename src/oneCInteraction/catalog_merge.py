@@ -23,7 +23,7 @@ class CatalogMergeMixin:
 
     def _doc_rows(self, l_stockIn: list, s_productUuidIn: str, s_fromVarIn: str, s_toVarIn: str, s_toProductUuidIn: str = "") -> list:
         return [{"product": {"kind": "nomenclature", "uuid": s_productUuidIn}, "from_variety": {"kind": "variety", "uuid": s_fromVarIn} if s_fromVarIn else "",
-                 "to_variety": {"kind": "variety", "uuid": s_toVarIn}, "to_product": {"kind": "nomenclature", "uuid": s_toProductUuidIn or s_productUuidIn},
+                 "to_variety": {"kind": "variety", "uuid": s_toVarIn} if s_toVarIn else "", "to_product": {"kind": "nomenclature", "uuid": s_toProductUuidIn or s_productUuidIn},
                  "qty": r["qty"], "warehouse": {"catalog": "Склады", "uuid": r["warehouse_uuid"]}, "warehouse_name": r["warehouse"]} for r in l_stockIn]
 
     @staticmethod
@@ -181,28 +181,40 @@ class CatalogMergeMixin:
 
     # ---- move_stock_to_variety -----------------------------------------------------
     def move_stock_to_variety(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
-        """items: [{source_code, source_variety_uuid?, target_variety_uuid, warehouse_uuid?, qty?, comment?}]. Every source variety goes to its own target
+        """items: [{source_code, source_variety_uuid?, source_without_variety?, target_variety_uuid | target_code, warehouse_uuid?, qty?, comment?}]. Stock «without
+        characteristic» moves too: source_without_variety=true takes the source card's stock without a variety, and without target_variety_uuid the target is the
+        card target_code (its stock without a variety). Every source variety goes to its own target
         variety, one posted document (КомплектацияНоменклатуры, «разукомплектация») per pair «variety + warehouse». Without warehouse_uuid and qty the whole
         balance of the variety on all warehouses moves. source_variety_uuid may be left out only when the card's stock sits on one variety (or none).
         Stops (row error): negative or too small balance, reserve, open orders, different units, forbidden group. Afterwards the balances of source and
         target on every warehouse are compared with the expected ones. Undo cancels the documents."""
         def prepare(c_ctx, l_it):
-            l_codes = sorted({_s(d.get("source_code")) for d in l_it if _s(d.get("source_code"))})
+            l_codes = sorted({_s(d.get(k)) for d in l_it for k in ("source_code", "target_code") if _s(d.get(k))})
             for s_c, l_n in self.gw.nodes_by_codes("nomenclature", l_codes).items():
                 c_ctx.cards[s_c] = [n for n in l_n if not n.get("is_group")] or l_n
 
         def plan(c_ctx, d):
-            d_s, d_v = c_ctx.card(_s(d.get("source_code"))), c_ctx.variety(_s(d.get("target_variety_uuid")))
-            d_row = {"source": _view(d_s), "target_variety": _view(d_v)}
-            if not d_v["owner_is_product"]:
-                return _Plan.refuse("forbidden", "shared_owner", "Власник варіації не картка товару.", **d_row)
-            d_t = c_ctx.card_by_uuid(d_v["owner_uuid"])
+            s_tv = _s(d.get("target_variety_uuid"))
+            d_s = c_ctx.card(_s(d.get("source_code")))
+            if s_tv:
+                d_v = c_ctx.variety(s_tv)
+                d_row = {"source": _view(d_s), "target_variety": _view(d_v)}
+                if not d_v["owner_is_product"]:
+                    return _Plan.refuse("forbidden", "shared_owner", "Власник варіації не картка товару.", **d_row)
+                d_t = c_ctx.card_by_uuid(d_v["owner_uuid"])
+            else:   # target without a variety: target_code names the card
+                if not _s(d.get("target_code")):
+                    raise ValidationError("Потрібен target_variety_uuid, а для залишку без характеристики target_code (картка призначення).")
+                d_v, d_t = None, c_ctx.card(_s(d.get("target_code")))
+                if d_t.get("is_group"):
+                    raise ValidationError("target_code має бути карткою, не групою.")
+                d_row = {"source": _view(d_s), "target_variety": None, "target_without_variety": True}
             d_row["target_product"] = _view(d_t) if d_t else None
             if d_t is None or c_ctx.in_forbidden(d_s) or c_ctx.in_forbidden(d_t):
                 return _Plan.refuse("forbidden", "forbidden_group", "Картка або товар варіації лежить у забороненій групі.", **d_row)
             if d_s["uuid"] == d_t["uuid"]:
                 raise ValidationError("Для переводу в межах одного товару є merge_varieties.")
-            if d_s["deleted"] or d_v["deleted"]:
+            if d_s["deleted"] or (d_v or d_t)["deleted"]:
                 raise ValidationError("Обʼєкт позначений на видалення.")
             s_sv, s_wh, n_qty = _s(d.get("source_variety_uuid")), _s(d.get("warehouse_uuid")), d.get("qty")
             d_sv = None
@@ -212,10 +224,13 @@ class CatalogMergeMixin:
                     raise ValidationError("source_variety_uuid не належить картці source_code.")
                 d_row["source_variety"] = _view(d_sv)
             l_all = self.gw.stock_of("nomenclature", d_s["uuid"])
-            if not s_sv and len({r["variety_uuid"] or "" for r in l_all}) > 1:
+            b_src_none = bool(d.get("source_without_variety"))
+            if b_src_none and s_sv:
+                raise ValidationError("source_without_variety не поєднується з source_variety_uuid.")
+            if not s_sv and not b_src_none and len({r["variety_uuid"] or "" for r in l_all}) > 1:
                 return _Plan.refuse("error", "source_variety_required", "Залишок картки лежить на кількох варіаціях: вкажіть source_variety_uuid.", **d_row,
                                     varieties=sorted({r["variety_uuid"] or "" for r in l_all}))
-            l_rows = [r for r in l_all if (r["variety_uuid"] or "") == s_sv] if s_sv else list(l_all)
+            l_rows = [r for r in l_all if (r["variety_uuid"] or "") == s_sv] if (s_sv or b_src_none) else list(l_all)
             if s_wh:
                 l_rows = [r for r in l_rows if r["warehouse_uuid"] == s_wh]
             if n_qty is not None:
@@ -240,7 +255,8 @@ class CatalogMergeMixin:
             su, tu = self.gw.stock_unit(d_s["uuid"]), self.gw.stock_unit(d_t["uuid"])
             if su["class"] != tu["class"] or abs(float(su["coef"] or 0) - float(tu["coef"] or 0)) > 1e-9:
                 return _Plan.refuse("error", "unit_differs", f"Одиниці зберігання різні: {su['name']} і {tu['name']}.", **d_row)
-            l_tgt = self.gw.stock_of("variety", d_v["uuid"])
+            s_tvu = d_v["uuid"] if d_v else ""
+            l_tgt = self.gw.stock_of("variety", s_tvu) if d_v else [r for r in self.gw.stock_of("nomenclature", d_t["uuid"]) if not r["variety_uuid"]]
             d_tb = {r["warehouse_uuid"]: r["qty"] for r in l_tgt}
             d_row["target_stock_before"] = _total(l_tgt)
             l_block = []
@@ -260,12 +276,12 @@ class CatalogMergeMixin:
                 n_q = n_qty if n_qty is not None else r["qty"]
                 s_fv = r["variety_uuid"] or ""
                 l_ch.append({"kind": "doc", "type": "stock_move", "field": "document", "old": None,
-                             "new": {"rows": self._doc_rows([{**r, "qty": n_q}], d_s["uuid"], s_fv, d_v["uuid"], d_t["uuid"]), "comment": s_comment0, "qty": n_q,
+                             "new": {"rows": self._doc_rows([{**r, "qty": n_q}], d_s["uuid"], s_fv, s_tvu, d_t["uuid"]), "comment": s_comment0, "qty": n_q,
                                      "warehouse_uuid": r["warehouse_uuid"], "source": {"product": d_s["uuid"], "variety": s_fv, "unit": su["uuid"], "coef": su["coef"]},
-                                     "target": {"product": d_t["uuid"], "variety": d_v["uuid"], "unit": tu["uuid"], "coef": tu["coef"]}}})
+                                     "target": {"product": d_t["uuid"], "variety": s_tvu, "unit": tu["uuid"], "coef": tu["coef"]}}})
                 d_exp[(s_fv, r["warehouse_uuid"])] = round(r["qty"] - n_q, 6)
                 d_tgt_add[r["warehouse_uuid"]] = round(d_tgt_add.get(r["warehouse_uuid"], 0.0) + n_q, 6)
-                l_docs.append({"source_variety": d_sv["name"] if d_sv else (s_fv or None), "source_variety_uuid": s_fv or None, "target_variety": d_v["name"],
+                l_docs.append({"source_variety": d_sv["name"] if d_sv else (s_fv or None), "source_variety_uuid": s_fv or None, "target_variety": d_v["name"] if d_v else None,
                                "warehouse": r["warehouse"], "warehouse_uuid": r["warehouse_uuid"], "qty": n_q, "comment": s_comment0,
                                "source_before": r["qty"], "source_after": round(r["qty"] - n_q, 6),
                                "target_before": d_tb.get(r["warehouse_uuid"], 0.0), "target_after": None})
@@ -273,7 +289,7 @@ class CatalogMergeMixin:
                 x["target_after"] = round(x["target_before"] + d_tgt_add[x["warehouse_uuid"]], 6)
             d_row.update(documents=l_docs, documents_count=len(l_docs), stock_moved=[{"warehouse": x["warehouse"], "qty": x["qty"], "from_variety": x["source_variety_uuid"]} for x in l_docs])
             l_chk = [{"kind": "pv_wh", "product": d_s["uuid"], "variety": s_fv, "warehouse": w, "qty": q} for (s_fv, w), q in d_exp.items()]
-            l_chk += [{"kind": "pv_wh", "product": d_t["uuid"], "variety": d_v["uuid"], "warehouse": w, "qty": round(d_tb.get(w, 0.0) + q, 6)} for w, q in d_tgt_add.items()]
+            l_chk += [{"kind": "pv_wh", "product": d_t["uuid"], "variety": s_tvu, "warehouse": w, "qty": round(d_tb.get(w, 0.0) + q, 6)} for w, q in d_tgt_add.items()]
             l_ch.append(self._check(l_chk))
             return _Plan("ok", d_rowIn=d_row, l_changesIn=l_ch)
         return self._run("move_stock_to_variety", l_itemsIn, b_dryRunIn, plan, prepare)

@@ -315,3 +315,22 @@ def test_not_duplicates_file_survives_a_new_connection(tmp_path):
     p = str(tmp_path / "nd.json")
     NotDuplicates(p).add("2", "1", "x")
     assert NotDuplicates(p).has("1", "2") and NotDuplicates(p).entries()[0]["code_a"] == "1"
+
+
+def test_move_stock_without_characteristic_to_a_card_and_from_a_card():
+    conn, gw = make_catalog()
+    r = conn.catalog.move_stock_to_variety([{"source_code": "00000010002", "target_code": "00000010001"}], b_dryRunIn=False)
+    assert st(r) == ["changed"], r
+    assert [x for x in gw.stock_of("nomenclature", "p1") if x["variety_uuid"] == ""][0]["qty"] == 7.0 and total(gw, "p2") == 0
+    u = conn.catalog.undo_operation(r["operation"], b_dryRunIn=False)
+    assert all(x["status"] == "changed" for x in u["results"]), u
+    assert total(gw, "p2") == 7.0 and total(gw, "p1") == 0
+    # from the empty characteristic of a card that also has stock on a variety
+    gw.stock_rows.append({"product": "pv3", "variety": "", "wh": "w1", "qty": 3.0})
+    gw.units["p1"] = [dict(gw.units["pv3"][0])]
+    it = {"source_code": "00000010012", "target_code": "00000010001"}
+    assert conn.catalog.move_stock_to_variety([it])["results"][0]["reason_code"] == "source_variety_required"
+    x = conn.catalog.move_stock_to_variety([{**it, "source_without_variety": True}])["results"][0]
+    assert x["status"] == "would_change" and x["documents"][0]["qty"] == 3.0 and x["documents"][0]["target_variety"] is None
+    assert conn.catalog.move_stock_to_variety([{"source_code": "00000010002"}])["results"][0]["reason_code"] == "invalid"
+    assert conn.catalog.move_stock_to_variety([{**it, "source_without_variety": True, "source_variety_uuid": "var-4"}])["results"][0]["reason_code"] == "invalid"
