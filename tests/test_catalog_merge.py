@@ -293,3 +293,25 @@ def test_replace_moves_barcodes_of_source_to_target_and_undo_returns_them():
     assert all(e["status"] == "changed" for e in u["results"]), u
     d = {b["id"]: b for b in gw.barcodes}
     assert d["bs1"]["owner"] == "pv2" and d["bs1"]["variety"] == "var-3" and d["bs2"]["owner"] == "pv2"
+
+
+def test_pairs_marked_as_not_duplicates_are_not_merged_or_replaced():
+    conn, gw = make_catalog()
+    it = [{"code_a": "00000010010", "code_b": "00000010011", "reason": "різні бренди"}]
+    assert conn.catalog.mark_not_duplicates(it)["results"][0]["status"] == "would_change" and conn.catalog.list_not_duplicates()["pairs"] == []
+    assert conn.catalog.mark_not_duplicates(it, False)["results"][0]["status"] == "changed"
+    assert conn.catalog.mark_not_duplicates(it, False)["results"][0]["status"] == "unchanged"
+    pair = {"source_code": "00000010011", "target_code": "00000010010"}
+    assert conn.catalog.merge_products([pair])["results"][0]["reason_code"] == "marked_not_duplicates"
+    assert conn.catalog.replace_product_in_documents([pair])["results"][0]["reason_code"] == "marked_not_duplicates"
+    assert conn.catalog.merge_products([{**pair, "ignore_not_duplicate_mark": True}])["results"][0].get("reason_code") != "marked_not_duplicates"
+    assert conn.catalog.mark_not_duplicates([{**it[0], "code_a": "00000010011", "code_b": "00000010010", "remove": True}], False)["results"][0]["status"] == "changed"
+    assert conn.catalog.merge_products([pair])["results"][0].get("reason_code") != "marked_not_duplicates"
+    assert conn.catalog.mark_not_duplicates([{"code_a": "1", "code_b": "00000010010"}])["results"][0]["reason_code"] == "not_found"
+
+
+def test_not_duplicates_file_survives_a_new_connection(tmp_path):
+    from oneCInteraction.catalog_notdup import NotDuplicates
+    p = str(tmp_path / "nd.json")
+    NotDuplicates(p).add("2", "1", "x")
+    assert NotDuplicates(p).has("1", "2") and NotDuplicates(p).entries()[0]["code_a"] == "1"

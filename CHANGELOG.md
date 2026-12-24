@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (not duplicates)
+- `mark_not_duplicates` (items `{code_a, code_b, reason?, remove?}`) and `list_not_duplicates`: pairs of cards checked and found NOT to be duplicates (e.g. the same model of different brands). `merge_products` and `replace_product_in_documents` stop on them (`marked_not_duplicates`) unless `ignore_not_duplicate_mark=true`. The list is a JSON file (`Connection.catalog_not_duplicates_path`) or memory.
+
 ## Unreleased (image names)
 - Pictures get the running number as «Наименование» (1, 2, 3 …, the next free one among the card's files) instead of the file name; the file name stays in `ИмяФайла`. New tool `rename_product_images` numbers the files written earlier («1.png», «--2257»); journal and undo.
 
