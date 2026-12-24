@@ -29,12 +29,12 @@ def make_world(l_extraRows=None, **kw):
 
     def handler(s_text, d_params):
         if "&SearchVal" in s_text:
-            return [{"Ref": r, "DeletionMark": False, "Assignment": FakeRef(), "AssignmentName": ""}
+            return [{"Ref": r, "DeletionMark": False, "Assignment": FakeRef(), "AssignmentName": "Справочник \"Характеристики номенклатуры\""}
                     for n, (r, _) in d_props.items() if n == d_params["SearchVal"]]
         if "ЗначенияСвойствОбъектов AS Значения" in s_text:
             return [{"Ref": r, "Name": v} for n, (pr, _) in d_props.items() if pr is d_params["Owner"] for r, v in d_vals[n]]
         if "СвойстваОбъектов AS Свойства" in s_text:
-            return [{"Ref": r, "Name": n} for n, (r, _) in d_props.items()]
+            return [{"Ref": r, "Name": n, "AssignmentName": "Справочник \"Характеристики номенклатуры\""} for n, (r, _) in d_props.items()]
         return (l_extraRows or (lambda t, p: []))(s_text, d_params)
 
     c = make_conn(handler, **kw)
@@ -183,7 +183,7 @@ class CreateAndVarietyTestCase(unittest.TestCase):
         self.assertIn("наявну", r.l_warnings[-2])
         c.c_v8.Catalogs.ХарактеристикиНоменклатуры.CreateItem.assert_not_called()
         c.c_v8.Documents.УстановкаЦенНоменклатуры.CreateDocument.assert_not_called()
-        self.assertEqual(r.d_fields["name"], "Колір: Чорний, Розмір: 42")
+        self.assertEqual(r.d_fields["name"], "Чорний, 42")
         with self.assertRaises(ValidationError):
             c.nomenclature.add_variety("A", [Characteristic("Розмір", "42"), Characteristic("Колір", "Чорний")], b_reuseExistingIn=False)
 
@@ -205,3 +205,27 @@ class CreateAndVarietyTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CharacteristicAssignmentTestCase(unittest.TestCase):
+    """A property of the same name exists twice: for the card («Номенклатура») and for characteristics. A variety must get the second one."""
+    def _conn(self):
+        r_card, r_char = FakeRef(s_uuid="p-card"), FakeRef(s_uuid="p-char")
+
+        def handler(s_text, d_params):
+            if "&SearchVal" in s_text:
+                return [{"Ref": r_card, "DeletionMark": False, "Assignment": FakeRef(), "AssignmentName": 'Справочник "Номенклатура"'},
+                        {"Ref": r_char, "DeletionMark": False, "Assignment": FakeRef(), "AssignmentName": 'Справочник  "Характеристики номенклатуры"'}]
+            return []
+        return make_conn(handler), r_card, r_char
+
+    def test_a_variety_gets_the_characteristic_property_a_card_the_card_one(self):
+        c, r_card, r_char = self._conn()
+        self.assertIs(c.properties._resolve_property_ref("Колір", None, True)[0], r_char)
+        self.assertIs(c.properties._resolve_property_ref("Колір", None, False)[0], r_card)
+        self.assertIs(c.properties._find_property("Колір", None, {}, True)["ref"], r_char)
+
+    def test_without_a_characteristic_property_nothing_is_found_for_a_variety(self):
+        c = make_conn(lambda t, p: [{"Ref": FakeRef(), "DeletionMark": False, "Assignment": FakeRef(), "AssignmentName": 'Справочник "Номенклатура"'}]
+                      if "&SearchVal" in t else [])
+        self.assertIsNone(c.properties._resolve_property_ref("Колір", None, True)[0])

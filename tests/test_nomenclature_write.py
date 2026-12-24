@@ -122,7 +122,7 @@ class PricesVarietyImageTestCase(unittest.TestCase):
             make_conn().nomenclature.add_variety("A", [Characteristic("Розмір", "42")])
         c = self.conn({"ХарактеристикиНоменклатуры": [{"Code": "7"}]})
         r = c.nomenclature.add_variety("A", [Characteristic("Розмір", "42")], b_dryRunIn=True, b_createMissingValuesIn=True, b_reuseExistingIn=False)
-        self.assertEqual(r.d_fields["name"], "Розмір: 42")
+        self.assertEqual(r.d_fields["name"], "42")
         self.assertIn("вже існує", r.l_errors[0])
         with self.assertRaises(ValidationError):
             c.nomenclature.add_variety("A", [])
@@ -130,7 +130,7 @@ class PricesVarietyImageTestCase(unittest.TestCase):
         c2.properties.write_batch = MagicMock()
         c2.nomenclature.add_variety("A", [{"name": "Розмір", "value": "42"}], {"Розничная": 5}, b_createMissingValuesIn=True)
         c2.c_v8.Catalogs.ХарактеристикиНоменклатуры.CreateItem.return_value.Write.assert_called_once()
-        c2.c_v8.Documents.УстановкаЦенНоменклатуры.CreateDocument.return_value.Write.assert_called_once()
+        c2.c_v8.Documents.УстановкаЦенНоменклатуры.CreateDocument.return_value.Write.assert_called_once_with(c2.c_v8.DocumentWriteMode.Posting)  # the price document is POSTED
 
     def test_attach_image(self):
         with self.assertRaises(ReadOnlyError):

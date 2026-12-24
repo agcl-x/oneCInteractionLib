@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (add_variety)
+- Fix: `add_variety` writes the variety's properties with the assignment «Характеристики номенклатури» (e.g. Колір 000000008, Розмір 000000004), no longer the card's twins of the same name (000000040, 000000002). Property lookup takes the characteristic assignment when the target is a characteristic (`properties._plan`, `write_batch`); a property that has no characteristic twin is reported as not found.
+- Fix: variety names are the values only, «Синій, L», not «Колір: Синій, Розмір: L».
+- Fix: the price document of `add_variety` is posted (if posting fails it is saved unposted with a warning).
+
 ## Unreleased (stock without characteristic)
 - `move_stock_to_variety` moves stock «without characteristic»: `source_without_variety: true` takes the source card's stock that has no variety, and an item without `target_variety_uuid` but with `target_code` moves it to the target card's empty characteristic (the document row gets an empty characteristic). Not run on a real base.
 

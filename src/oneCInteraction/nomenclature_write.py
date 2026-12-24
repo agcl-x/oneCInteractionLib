@@ -32,9 +32,9 @@ def _try(c_planIn, s_whatIn, fn):
         return None
 
 
-def _check_properties(c_selfIn, c_planIn, l_propsIn, c_refIn, b_createIn: bool) -> None:
+def _check_properties(c_selfIn, c_planIn, l_propsIn, c_refIn, b_createIn: bool, b_characteristicIn=None) -> None:
     """Resolves properties/values without writing; missing ones become plan errors (with suggestions) unless creation is allowed."""
-    c_p = c_selfIn.c_connection.properties._plan(l_propsIn, c_refIn, b_createIn)
+    c_p = c_selfIn.c_connection.properties._plan(l_propsIn, c_refIn, b_createIn, b_characteristicIn)
     c_planIn.l_errors += c_p["errors"]
     c_planIn.l_warnings += c_p["warnings"]
     c_planIn.d_resolved["properties"] = [{"name": d["prop_name"], "value": d["value_text"], "type": d["kind"],
@@ -280,8 +280,16 @@ class NomenclatureWriteMixin:
                 c_row.ХарактеристикаНоменклатуры = c_charRefIn
             c_row.ТипЦен, c_row.Цена, c_row.Валюта, c_row.ЕдиницаИзмерения = c_t, n_val, c_cur, c_unit
         c_mode = self.c_v8.DocumentWriteMode.Posting if b_postIn else self.c_v8.DocumentWriteMode.Write
-        self.c_connection.com_write(c_doc, "документ «Установка цін номенклатури»", c_mode)
-        c_planIn.s_number, c_planIn.b_posted = str(c_doc.Номер), bool(b_postIn)
+        b_posted = bool(b_postIn)
+        try:
+            self.c_connection.com_write(c_doc, "документ «Установка цін номенклатури»", c_mode)
+        except OneCError as e:
+            if not b_postIn:
+                raise
+            c_planIn.l_warnings.append(f"Документ установки цін не проведено ({e}); збережено непроведеним.")
+            self.c_connection.com_write(c_doc, "документ «Установка цін номенклатури»")
+            b_posted = False
+        c_planIn.s_number, c_planIn.b_posted = str(c_doc.Номер), b_posted
         c_planIn.s_uuid = uuid_of(self.c_v8, c_doc.Ссылка)
 
     def set_prices(self, s_articleIn: str, d_pricesIn: dict, dt_dateIn: datetime = None, b_dryRunIn: bool = False,
@@ -298,7 +306,7 @@ class NomenclatureWriteMixin:
     def add_variety(self, s_articleIn: str, l_characteristicsIn: list, d_pricesIn: dict = None,
                     b_dryRunIn: bool = False, b_createMissingValuesIn: bool = False, b_reuseExistingIn: bool = True) -> structures.WriteResult:
         """Creates a characteristic (variety) of a product from [Characteristic | {'name','value'}] and, if d_pricesIn is
-        given, an unposted price document for it. Pair order does not matter: pairs are sorted and the product's existing
+        given, a POSTED price document for it (saved unposted with a warning when posting fails). Pair order does not matter: pairs are sorted and the product's existing
         characteristics with the same (property, value) set are looked up first; with b_reuseExistingIn=True that one is
         returned (nothing created, prices untouched), otherwise it is an error. Properties/values missing in 1C are an
         error with suggestions unless b_createMissingValuesIn=True."""
@@ -310,11 +318,11 @@ class NomenclatureWriteMixin:
         l_props = sorted(({"name": str(p["name"]).strip(), "value": str(p["value"]).strip()} for p in l_props), key=lambda p: norm(p["name"]))
         with self.c_connection.lock:
             c_prod = self._product_ref(s_articleIn)
-            c_p = _check_properties(self, c_plan, l_props, None, b_createMissingValuesIn)
+            c_p = _check_properties(self, c_plan, l_props, None, b_createMissingValuesIn, True)
             d_canon = {norm(d["name_in"]): (d["prop_name"], d["value_text"]) for d in c_p["items"]}  # spelling already in 1C
             l_props = [{"name": d_canon.get(norm(p["name"]), (p["name"], p["value"]))[0],
                         "value": d_canon.get(norm(p["name"]), (p["name"], p["value"]))[1]} for p in l_props]
-            s_name = ", ".join(f"{p['name']}: {p['value']}" for p in l_props)
+            s_name = ", ".join(p["value"] for p in l_props)          # «Синій, L»: values only, properties in name order
             c_plan.d_fields.update({"name": s_name, "properties": l_props})
             s_key = {(norm(p["name"]), norm(p["value"])) for p in l_props}
             d_exist = next((d for d in self.c_connection.characteristics.for_ref(c_prod)
@@ -350,7 +358,7 @@ class NomenclatureWriteMixin:
             if isinstance(c_res, structures.WriteResult) and c_res.d_fields.get("created"):
                 c_plan.d_fields["created"] = c_res.d_fields["created"]
             if d_pricesIn:
-                self._price_document(c_plan, c_prod, c_char.Ссылка, d_pricesIn, None, False)
+                self._price_document(c_plan, c_prod, c_char.Ссылка, d_pricesIn, None, True)
         return c_plan
 
     # ---- images --------------------------------------------------------
