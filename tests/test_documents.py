@@ -481,3 +481,25 @@ class ComWriteReasonTestCase(unittest.TestCase):
             c.com_write(obj2, "документ", c.c_v8.DocumentWriteMode.Write)   # a plain write may retry, but the first reason survives
         self.assertEqual(obj2.Write.call_count, 2)
         self.assertIn("Причина 2", str(cm.exception))
+
+
+class PricePostFillTestCase(unittest.TestCase):
+    def test_post_fills_empty_calc_method_without_touching_prices(self):
+        c = conn(read_only=False)
+        way = "По процентной наценке на базовый тип"
+        def row(t_way, row_way):
+            t = MagicMock(); t.IsEmpty.return_value = False; t.СпособРасчетаЦены = t_way
+            return SimpleNamespace(ТипЦен=t, СпособРасчетаЦены=row_way, Цена=340.0)
+        rows = [row("", ""), row(way, ""), row(way, way)]
+        obj = SimpleNamespace(Номер="916", Дата="2026-12-24", Проведен=False, ПометкаУдаления=False, Write=MagicMock(), Товары=rows)
+        ref = MagicMock(); ref.GetObject.return_value = obj
+        c.documents._ref_by_uuid = lambda n, u: ref
+        r = c.documents.post_document("УстановкаЦенНоменклатуры", "11111111-1111-1111-1111-111111111111", b_dryRunIn=True)
+        self.assertEqual(r.d_fields["price_rows_without_method"], 1)
+        self.assertEqual(rows[1].СпособРасчетаЦены, "")          # a dry run changes nothing
+        obj.Write.assert_not_called()
+        r = c.documents.post_document("УстановкаЦенНоменклатуры", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(rows[1].СпособРасчетаЦены, way)
+        self.assertEqual(rows[0].СпособРасчетаЦены, "")          # a type without a method stays empty
+        self.assertEqual(rows[1].Цена, 340.0)
+        obj.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Posting)
