@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (empty calculation method test)
+- `post_document` for price documents judges an empty `СпособРасчетаЦены` by the presentation in a query (`ПРЕДСТАВЛЕНИЕССЫЛКИ`), not by `str()` of the COM enumeration value (which is not empty for an empty value, so nothing was filled).
+
 ## Unreleased (price calculation method)
 - `set_prices` / `add_variety`: `СпособРасчетаЦены` of the price type is always copied into the rows (an error if it cannot be set).
 - `post_document` for «Установка цін номенклатури» fills an empty `СпособРасчетаЦены` of rows from the price type before posting (prices are not recalculated); dry_run reports the number of such rows (`price_rows_without_method`).
