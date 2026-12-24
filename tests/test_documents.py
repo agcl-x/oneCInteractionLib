@@ -435,3 +435,31 @@ class PostDocumentTestCase(unittest.TestCase):
         c, _ = self._conn()
         with self.assertRaises(ValidationError):
             c.documents.post_document("Документ.X; DROP", "1")
+
+    def test_number_in_several_years_needs_date(self):
+        c, obj = self._conn()
+        c.documents._ref_by_uuid = lambda n, u: MagicMock(GetObject=lambda: obj)
+        rows = [{"docRef": "u1", "DocDate": "2025-01-01"}, {"docRef": "u2", "DocDate": "2026-01-01"}]
+        calls = []
+        c.c_connection = c.documents.c_connection
+        c.documents.c_connection.query_rows = lambda t, p=None, n=0: (calls.append((t, p)) or rows)
+        with self.assertRaises(ValidationError) as cm:
+            c.documents.post_document("ПеремещениеТоваров", "5")
+        self.assertIn("date", str(cm.exception))
+        rows[:] = rows[1:]
+        r = c.documents.post_document("ПеремещениеТоваров", "5", s_dateIn="2026")
+        self.assertIn("D1", calls[-1][1])
+        self.assertTrue(r.b_posted)
+        with self.assertRaises(ValidationError):
+            c.documents.post_document("ПеремещениеТоваров", "5", s_dateIn="26")
+
+
+class ComWriteReasonTestCase(unittest.TestCase):
+    def test_posting_refusal_carries_1c_messages(self):
+        c = make_conn(read_only=False)
+        c.c_v8.ПолучитьСообщенияПользователю = MagicMock(side_effect=[[], [SimpleNamespace(Текст="Не заповнено «Валюта»")]])
+        obj = MagicMock()
+        obj.Write.side_effect = Exception("Не вдалося провести Установка цен номенклатуры")
+        with self.assertRaises(OneCError) as cm:
+            c.com_write(obj, "документ", c.c_v8.DocumentWriteMode.Posting)
+        self.assertIn("Повідомлення 1С: Не заповнено «Валюта»", str(cm.exception))

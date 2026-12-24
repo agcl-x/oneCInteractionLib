@@ -8,7 +8,7 @@ Rules for every create_* method:
 Metadata names come from 'Реквізити_ключових_об'єктів.md'.
 """
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ._com import com_date, to_simple, uuid_of
 from ._normalize import closest, norm
@@ -460,9 +460,10 @@ class DocumentsManager:
         return c_plan
 
     # ---- posting any document ----------------------------------------------
-    def post_document(self, s_docTypeIn: str, s_numberOrUuidIn: str, b_dryRunIn: bool = False) -> structures.WriteResult:
+    def post_document(self, s_docTypeIn: str, s_numberOrUuidIn: str, b_dryRunIn: bool = False, s_dateIn: str = "") -> structures.WriteResult:
         """Posts an existing document of ANY type of the configuration (by number or UUID). A deletion-marked document is refused, a posted one is
-        left as it is. 1C may refuse to post (closed period, not enough stock, ...): the error text says why and the document stays as it was."""
+        left as it is. The same number can exist in different years: s_dateIn ('YYYY-MM-DD', or just 'YYYY') picks the document by its date;
+        without it an ambiguous number is an error that lists the candidates. 1C may refuse to post (closed period, not enough stock, ...): the error text says why and the document stays as it was."""
         self.c_connection.guard_write(b_dryRunIn)
         c_plan = structures.WriteResult("post_document", b_dryRunIn)
         s_name, s_id = str(s_docTypeIn or "").strip(), str(s_numberOrUuidIn or "").strip()
@@ -474,12 +475,29 @@ class DocumentsManager:
                 raise NotFoundError(f"Типу документа '{s_name}' немає в конфігурації (describe_metadata('Документы')).")
             c_ref = self._ref_by_uuid(s_name, s_id) if "-" in s_id and len(s_id) in (32, 36) else None
             if c_ref is None:
+                s_date = str(s_dateIn or "").strip()
+                if s_date and not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", s_date):
+                    raise ValidationError("date: формат РРРР-ММ-ДД (або лише РРРР чи РРРР-ММ).")
+                d_params = {"N": s_id}
+                s_where = "Номер = &N"
+                if s_date:
+                    l_p = [int(x) for x in s_date.split("-")]
+                    dt_from = datetime(l_p[0], l_p[1] if len(l_p) > 1 else 1, l_p[2] if len(l_p) > 2 else 1)
+                    if len(l_p) == 3:
+                        dt_to = dt_from + timedelta(days=1)
+                    elif len(l_p) == 2:
+                        dt_to = datetime(l_p[0] + (l_p[1] == 12), l_p[1] % 12 + 1, 1)
+                    else:
+                        dt_to = datetime(l_p[0] + 1, 1, 1)
+                    d_params.update({"D1": com_date(dt_from), "D2": com_date(dt_to)})
+                    s_where += " И Дата >= &D1 И Дата < &D2"
                 l_hit = self.c_connection.query_rows(
-                    f"SELECT TOP 2 Ссылка AS docRef FROM Документ.{s_name} WHERE Номер = &N ORDER BY Дата DESC", {"N": s_id}, 2)
+                    f"SELECT TOP 6 Ссылка AS docRef, Дата AS DocDate FROM Документ.{s_name} WHERE {s_where} ORDER BY Дата DESC", d_params, 6)
                 if not l_hit:
-                    raise NotFoundError(f"Документ {s_name} '{s_id}' не знайдено.")
+                    raise NotFoundError(f"Документ {s_name} '{s_id}'{' за ' + s_date if s_date else ''} не знайдено.")
                 if len(l_hit) > 1:
-                    raise ValidationError(f"Номер '{s_id}' є в кількох документів {s_name}: вкажіть UUID.")
+                    s_list = "; ".join(f"{to_simple(self.c_v8, h['DocDate'])} (UUID {h['docRef']})" for h in l_hit)
+                    raise ValidationError(f"Номер '{s_id}' є в кількох документів {s_name}: вкажіть date (РРРР-ММ-ДД) або UUID. Знайдено: {s_list}.")
                 c_ref = self._ref_by_uuid(s_name, l_hit[0]["docRef"])
             c_obj = c_ref.GetObject()
             c_plan.s_uuid, c_plan.s_number = uuid_of(self.c_v8, c_ref), str(c_obj.Номер)

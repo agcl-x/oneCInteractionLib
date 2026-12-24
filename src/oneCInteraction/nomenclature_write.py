@@ -279,6 +279,15 @@ class NomenclatureWriteMixin:
             if c_charRefIn is not None:
                 c_row.ХарактеристикаНоменклатуры = c_charRefIn
             c_row.ТипЦен, c_row.Цена, c_row.Валюта, c_row.ЕдиницаИзмерения = c_t, n_val, c_cur, c_unit
+            for s_attr in ("СпособРасчетаЦены", "ПроцентСкидкиНаценки"):    # as the 1C form does: the calculation method and percent of the price type
+                try:
+                    setattr(c_row, s_attr, getattr(c_t, s_attr))
+                except Exception as e:
+                    log_sys(f"УстановкаЦенНоменклатуры: {s_attr} not copied: {e}", 1)
+        try:
+            c_doc.Информация = ", ".join(t for t, _, _ in l_types)
+        except Exception:
+            pass
         c_mode = self.c_v8.DocumentWriteMode.Posting if b_postIn else self.c_v8.DocumentWriteMode.Write
         b_posted = bool(b_postIn)
         try:
