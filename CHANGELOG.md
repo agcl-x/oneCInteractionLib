@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (set_prices batch)
+- `nomenclature.set_prices_batch(items, dry_run)`: items `{code, variety_uuid?, prices: {price type: price}}` (≤200); one POSTED «Установка цін номенклатури» per row (not posted with a warning if 1C refuses); rows are independent. Not run on a real base.
+
 ## Unreleased (transfer, post any document)
 - `documents.create_transfer(from_warehouse, to_warehouse, items, dry_run, comment)`: unposted «Перемещение товаров»; rows `{code|article, characteristic?, quantity}`; the balance on the sender warehouse is checked (not enough = error, rows of one product together); same warehouse = error.
 - `documents.post_document(document_type, number_or_uuid, dry_run)`: posts an existing document of ANY configuration type (by number or UUID); a deletion-marked one is refused, a posted one is left as it is. Not run on a real base.

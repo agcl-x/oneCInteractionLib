@@ -302,6 +302,48 @@ class NomenclatureWriteMixin:
             self._price_document(c_plan, c_ref, None, d_pricesIn, dt_dateIn, b_postIn)
         return _finish(c_plan)
 
+    def _price_target(self, c_planIn, s_codeIn: str, s_varietyUuidIn: str):
+        """(product ref, variety ref or None) by the product's 1C code (or article) and an optional variety UUID; problems go to the plan."""
+        c_prod = self.c_connection.first_ref(
+            "SELECT TOP 1 Ссылка AS Ref FROM Справочник.Номенклатура WHERE (Код = &C ИЛИ Артикул = &C) AND ЭтоГруппа = ЛОЖЬ AND ПометкаУдаления = ЛОЖЬ", {"C": s_codeIn})
+        if c_prod is None:
+            c_planIn.l_errors.append(f"Товар '{s_codeIn}' не знайдено (код або артикул).")
+            return None, None
+        if not s_varietyUuidIn:
+            return c_prod, None
+        c_char = _try(c_planIn, "характеристику", lambda: self.c_connection.find_by_uuid("ХарактеристикиНоменклатуры", s_varietyUuidIn, "Характеристику"))
+        if c_char is not None and uuid_of(self.c_v8, c_char.Владелец) != uuid_of(self.c_v8, c_prod):
+            c_planIn.l_errors.append(f"Характеристика {s_varietyUuidIn} належить іншому товару.")
+        return c_prod, c_char
+
+    def set_prices_batch(self, l_itemsIn: list, b_dryRunIn: bool = False, dt_dateIn: datetime = None) -> list:
+        """Items [{code, variety_uuid?, prices: {price type name: price}}], up to 200. For each row one POSTED УстановкаЦенНоменклатуры
+        (posting refused by 1C: saved unposted with a warning). Rows are independent: a problem in one row stops only that row.
+        Returns [{row, code, variety_uuid, status ('ok'|'dry_run'|'error'), prices, document_number, document_uuid, posted, errors, warnings}]."""
+        self.c_connection.guard_write(b_dryRunIn)
+        if not isinstance(l_itemsIn, list) or not l_itemsIn or len(l_itemsIn) > 200:
+            raise ValidationError("items: від 1 до 200 рядків.")
+        l_out = []
+        with self.c_connection.lock:
+            for i, d in enumerate(l_itemsIn, 1):
+                d = d if isinstance(d, dict) else {}
+                s_code, s_var = str(d.get("code", "") or "").strip(), str(d.get("variety_uuid", "") or "").strip()
+                c_plan = structures.WriteResult("set_prices", b_dryRunIn)
+                if not s_code:
+                    c_plan.l_errors.append("Не вказано code товару.")
+                else:
+                    try:
+                        c_prod, c_char = self._price_target(c_plan, s_code, s_var)
+                        if c_prod is not None and not c_plan.l_errors:
+                            self._price_document(c_plan, c_prod, c_char, d.get("prices") or {}, dt_dateIn, True)
+                    except OneCError as e:
+                        c_plan.l_errors.append(str(e))
+                s_status = "error" if c_plan.l_errors else ("dry_run" if b_dryRunIn else "ok")
+                l_out.append({"row": i, "code": s_code, "variety_uuid": s_var, "status": s_status, "prices": c_plan.d_fields.get("prices", {}),
+                              "document_number": c_plan.s_number, "document_uuid": c_plan.s_uuid, "posted": c_plan.b_posted,
+                              "errors": list(c_plan.l_errors), "warnings": list(c_plan.l_warnings)})
+        return l_out
+
     # ---- varieties -----------------------------------------------------
     def add_variety(self, s_articleIn: str, l_characteristicsIn: list, d_pricesIn: dict = None,
                     b_dryRunIn: bool = False, b_createMissingValuesIn: bool = False, b_reuseExistingIn: bool = True) -> structures.WriteResult:
