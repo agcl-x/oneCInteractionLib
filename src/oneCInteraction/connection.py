@@ -512,12 +512,43 @@ class Connection:
 
     def com_write(self, c_objIn, s_whatIn: str, c_modeIn=None) -> None:
         """Writes a 1C object; converts COM failures into OneCError."""
+        self._take_user_messages()                    # messages of earlier operations are not the reason of this failure
         try:
             c_objIn.Write() if c_modeIn is None else c_objIn.Write(c_modeIn)
         except Exception as e:
             if self.b_write_load_fallback and self._write_in_load_mode(c_objIn, c_modeIn):
                 return
-            raise OneCError(f"Не вдалося записати {s_whatIn}: {format_com_error(e, self.s_prog_id)}") from e
+            s_why = format_com_error(e, self.s_prog_id)
+            l_msgs = self._take_user_messages()
+            if not l_msgs:
+                l_msgs = self._filling_messages(c_objIn)
+            if l_msgs:
+                s_why += " | Повідомлення 1С: " + "; ".join(m for m in l_msgs if m not in s_why)
+            raise OneCError(f"Не вдалося записати {s_whatIn}: {s_why}") from e
+
+    def _take_user_messages(self) -> list:
+        """Messages that 1C code put in the user message queue (Сообщить in posting handlers: the real reason of a refused posting);
+        reading clears the queue. Never raises."""
+        try:
+            c_v8 = self.c_v8
+            c_fn = getattr(c_v8, "ПолучитьСообщенияПользователю", None) or getattr(c_v8, "GetUserMessages")
+            l_out = []
+            for c_m in c_fn(True):
+                s_text = str(c_m.Текст).strip()
+                if s_text and s_text not in l_out:
+                    l_out.append(s_text)
+            return l_out
+        except Exception:
+            return []
+
+    def _filling_messages(self, c_objIn) -> list:
+        """Messages of the standard filling check of an object (what is not filled); empty when it passes or is not available."""
+        try:
+            if hasattr(c_objIn, "ПроверитьЗаполнение") and not c_objIn.ПроверитьЗаполнение():
+                return self._take_user_messages()
+        except Exception:
+            pass
+        return []
 
     def _write_in_load_mode(self, c_objIn, c_modeIn=None) -> bool:
         """Retry for objects whose before-write subscriptions fail over COM (e.g. 'передачі з клієнта на сервер мутабельного значення'):

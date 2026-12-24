@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (posting reasons)
+- A refused write/posting now carries 1C's own messages (the user message queue, else the filling check) in the error: «… | Повідомлення 1С: …».
+- Price documents copy `СпособРасчетаЦены` and `ПроцентСкидкиНаценки` of the price type into each row (as the 1C form does; posted documents have them) and fill `Информация`.
+- `post_document(..., s_dateIn)`: a number repeated in different years is picked by date (`РРРР`, `РРРР-ММ`, `РРРР-ММ-ДД`); an ambiguous number lists the candidates with dates and UUIDs.
+
 ## Unreleased (set_prices batch)
 - `nomenclature.set_prices_batch(items, dry_run)`: items `{code, variety_uuid?, prices: {price type: price}}` (≤200); one POSTED «Установка цін номенклатури» per row (not posted with a warning if 1C refuses); rows are independent. Not run on a real base.
 
