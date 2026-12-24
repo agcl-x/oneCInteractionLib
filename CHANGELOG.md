@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (transfer, post any document)
+- `documents.create_transfer(from_warehouse, to_warehouse, items, dry_run, comment)`: unposted «Перемещение товаров»; rows `{code|article, characteristic?, quantity}`; the balance on the sender warehouse is checked (not enough = error, rows of one product together); same warehouse = error.
+- `documents.post_document(document_type, number_or_uuid, dry_run)`: posts an existing document of ANY configuration type (by number or UUID); a deletion-marked one is refused, a posted one is left as it is. Not run on a real base.
+
 ## Unreleased (add_variety)
 - Fix: `add_variety` writes the variety's properties with the assignment «Характеристики номенклатури» (e.g. Колір 000000008, Розмір 000000004), no longer the card's twins of the same name (000000040, 000000002). Property lookup takes the characteristic assignment when the target is a characteristic (`properties._plan`, `write_batch`); a property that has no characteristic twin is reported as not found.
 - Fix: variety names are the values only, «Синій, L», not «Колір: Синій, Розмір: L».

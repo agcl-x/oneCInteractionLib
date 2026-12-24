@@ -216,9 +216,11 @@ class DocumentsManager:
                 return c_ref, None
         return c_ref, c_ref.ОсновнойДоговорКонтрагента
 
-    def _items(self, c_planIn, l_itemsIn: list, c_whRefIn, c_priceTypeIn, dt_in, b_priceRequiredIn: bool, b_discountOkIn: bool = True) -> list:
+    def _items(self, c_planIn, l_itemsIn: list, c_whRefIn, c_priceTypeIn, dt_in, b_priceRequiredIn: bool, b_discountOkIn: bool = True,
+               b_pricesIn: bool = True, b_stockErrorIn: bool = False) -> list:
         """Validates and resolves items: {article|code, characteristic, quantity, price, discount}. Missing price is taken
-        from the price type (ЦеныНоменклатуры, latest). Low stock is a warning, not an error."""
+        from the price type (ЦеныНоменклатуры, latest). Low stock is a warning, not an error.
+        b_pricesIn=False: no prices at all (transfers); b_stockErrorIn=True: the quantities of all rows together may not exceed the warehouse stock (an error)."""
         l_out = []
         if not l_itemsIn:
             c_planIn.l_errors.append("Список позицій порожній.")
@@ -252,29 +254,44 @@ class DocumentsManager:
                     c_char = self.c_connection.orders.resolve_characteristic(c_nom, s_char)
                 if c_char.IsEmpty():
                     c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): характеристику '{s_char}' не знайдено.")
-            n_disc = float(d.get("discount", 0) or 0)
-            if not 0 <= n_disc <= 100 or (n_disc and not b_discountOkIn):
-                c_planIn.l_errors.append(f"{s_pos}: знижка {n_disc}% неприпустима для цього документа.")
-            n_price = d.get("price")
-            if n_price is None and not b_priceRequiredIn and c_priceTypeIn is not None and not c_priceTypeIn.IsEmpty():
-                l_p = self.c_connection.query_rows(
-                    "SELECT Цена AS Price FROM РегистрСведений.ЦеныНоменклатуры.СрезПоследних(&D, ТипЦен = &T И Номенклатура = &N И ХарактеристикаНоменклатуры = &C)",
-                    {"D": dt_in, "T": c_priceTypeIn, "N": c_nom, "C": c_char}, 1)
-                n_price = l_p[0]["Price"] if l_p else None
-            if n_price is None:
-                c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): ціну не вказано і не знайдено у виді цін; вкажіть price.")
-                continue
-            if float(n_price) < 0:
-                c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): ціна від'ємна ({n_price}).")
+            n_disc, n_price = 0.0, 0.0
+            if b_pricesIn:
+                n_disc = float(d.get("discount", 0) or 0)
+                if not 0 <= n_disc <= 100 or (n_disc and not b_discountOkIn):
+                    c_planIn.l_errors.append(f"{s_pos}: знижка {n_disc}% неприпустима для цього документа.")
+                n_price = d.get("price")
+                if n_price is None and not b_priceRequiredIn and c_priceTypeIn is not None and not c_priceTypeIn.IsEmpty():
+                    l_p = self.c_connection.query_rows(
+                        "SELECT Цена AS Price FROM РегистрСведений.ЦеныНоменклатуры.СрезПоследних(&D, ТипЦен = &T И Номенклатура = &N И ХарактеристикаНоменклатуры = &C)",
+                        {"D": dt_in, "T": c_priceTypeIn, "N": c_nom, "C": c_char}, 1)
+                    n_price = l_p[0]["Price"] if l_p else None
+                if n_price is None:
+                    c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): ціну не вказано і не знайдено у виді цін; вкажіть price.")
+                    continue
+                if float(n_price) < 0:
+                    c_planIn.l_errors.append(f"{s_pos} ({s_art or s_code}): ціна від'ємна ({n_price}).")
             if c_whRefIn is not None:
                 l_stock = self.c_connection.query_rows(
                     "SELECT ЕСТЬNULL(СУММА(КоличествоОстаток), 0) AS Qty FROM РегистрНакопления.ТоварыНаСкладах.Остатки(, Склад = &W И Номенклатура = &N И ХарактеристикаНоменклатуры = &C)",
                     {"W": c_whRefIn, "N": c_nom, "C": c_char}, 1)
                 n_have = (l_stock[0]["Qty"] if l_stock else 0) or 0
-                if n_qty > n_have:
+                if n_qty > n_have and not b_stockErrorIn:
                     c_planIn.l_warnings.append(f"{s_pos} ({s_art or s_code}): на складі {n_have}, потрібно {n_qty}.")
-            l_out.append({"nom": c_nom, "char": c_char, "qty": n_qty, "price": float(n_price), "disc": n_disc,
+            else:
+                n_have = None
+            l_out.append({"nom": c_nom, "char": c_char, "qty": n_qty, "price": float(n_price), "disc": n_disc, "stock": n_have, "pos": s_pos,
                           "name": str(self.c_v8.String(c_nom)), "article": s_art or s_code, "characteristic": s_char})
+        if b_stockErrorIn and c_whRefIn is not None:
+            d_need = {}
+            for r in l_out:
+                k = (uuid_of(self.c_v8, r["nom"]), uuid_of(self.c_v8, r["char"]))
+                d_need[k] = d_need.get(k, 0.0) + r["qty"]
+            for r in l_out:
+                k = (uuid_of(self.c_v8, r["nom"]), uuid_of(self.c_v8, r["char"]))
+                if d_need.get(k) is not None and d_need[k] > (r["stock"] or 0) + 1e-9:
+                    c_planIn.l_errors.append(f"{r['pos']} ({r['article']}{', ' + r['characteristic'] if r['characteristic'] else ''}): на складі-відправнику {r['stock'] or 0}, "
+                                             f"потрібно {round(d_need[k], 6)}.")
+                    d_need[k] = None            # one error per product/characteristic
         return l_out
 
     def _price_type(self, c_planIn, s_nameIn: str):
@@ -400,6 +417,84 @@ class DocumentsManager:
                 n_total += self._fill_row_sums(c_doc, c_row, r["qty"], r["price"], r["disc"])
             c_doc.СуммаДокумента = round(n_total, 2)
             self._save(c_plan, c_doc, b_postIn, s_whatIn)
+        return c_plan
+
+    # ---- transfer between warehouses -------------------------------------
+    def create_transfer(self, s_fromWarehouseIn: str, s_toWarehouseIn: str, l_itemsIn: list, b_dryRunIn: bool = False,
+                        s_commentIn: str = "", dt_dateIn=None) -> structures.WriteResult:
+        """Unposted «Перемещение товаров»: sender warehouse, receiver warehouse, rows [{code|article, characteristic?, quantity}].
+        The balance on the sender warehouse is checked (all rows of one product/characteristic together): not enough is an error.
+        Post it afterwards with post_document. Metadata names are taken from the live base; defaults (operation kind, accounting flags)
+        come from 1C itself (Заполнить)."""
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("create_transfer", b_dryRunIn)
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            dt_date = dt_dateIn or datetime.now(self.c_connection.tz_kiev).replace(tzinfo=None)
+            if not hasattr(self.c_v8.Documents, "ПеремещениеТоваров"):
+                raise OneCError("У конфігурації 1С немає документа 'ПеремещениеТоваров' (перевірте describe_metadata('Документы')).")
+            c_from, c_to = self._warehouse(c_plan, s_fromWarehouseIn), self._warehouse(c_plan, s_toWarehouseIn)
+            if c_from is not None and c_to is not None and uuid_of(self.c_v8, c_from) == uuid_of(self.c_v8, c_to):
+                c_plan.l_errors.append("Склад-відправник і склад-отримувач однакові.")
+            c_org = self._org(c_plan)
+            l_rows = self._items(c_plan, l_itemsIn, c_from, None, dt_date, b_priceRequiredIn=False, b_pricesIn=False, b_stockErrorIn=True)
+            c_plan.d_fields.update({"from_warehouse": s_fromWarehouseIn, "to_warehouse": s_toWarehouseIn, "date": dt_date.isoformat(), "comment": s_commentIn,
+                                    "items": [{"article": r["article"], "name": r["name"], "characteristic": r["characteristic"], "quantity": r["qty"],
+                                               "stock_on_sender": r["stock"]} for r in l_rows],
+                                    "total_quantity": round(sum(r["qty"] for r in l_rows), 6), "posted": False})
+            if c_plan.l_errors or b_dryRunIn:
+                return _fail(c_plan)
+            c_doc = self.c_v8.Documents.ПеремещениеТоваров.CreateDocument()
+            try:
+                c_doc.Заполнить(None)
+            except Exception as e:
+                log_sys(f"ПеремещениеТоваров: default filling skipped: {e}", 1)
+            c_doc.Дата = com_date(dt_date)
+            c_doc.Организация, c_doc.СкладОтправитель, c_doc.СкладПолучатель = c_org, c_from, c_to
+            c_doc.Комментарий = s_commentIn or "Створено через oneCInteraction"
+            for r in l_rows:
+                c_row = c_doc.Товары.Add()
+                c_row.Номенклатура, c_row.ХарактеристикаНоменклатуры = r["nom"], r["char"]
+                c_row.ЕдиницаИзмерения, c_row.Коэффициент, c_row.Количество = r["nom"].ЕдиницаХраненияОстатков, 1, r["qty"]
+            self._save(c_plan, c_doc, False, "документ «Перемещение товаров»")
+        return c_plan
+
+    # ---- posting any document ----------------------------------------------
+    def post_document(self, s_docTypeIn: str, s_numberOrUuidIn: str, b_dryRunIn: bool = False) -> structures.WriteResult:
+        """Posts an existing document of ANY type of the configuration (by number or UUID). A deletion-marked document is refused, a posted one is
+        left as it is. 1C may refuse to post (closed period, not enough stock, ...): the error text says why and the document stays as it was."""
+        self.c_connection.guard_write(b_dryRunIn)
+        c_plan = structures.WriteResult("post_document", b_dryRunIn)
+        s_name, s_id = str(s_docTypeIn or "").strip(), str(s_numberOrUuidIn or "").strip()
+        if not re.fullmatch(r"[A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9_]+", s_name) or not s_id:
+            raise ValidationError("Потрібні тип документа (імʼя з конфігурації, наприклад ПеремещениеТоваров) і номер або UUID.")
+        with self.c_connection.lock:
+            self.c_connection.require_connection()
+            if not hasattr(self.c_v8.Documents, s_name):
+                raise NotFoundError(f"Типу документа '{s_name}' немає в конфігурації (describe_metadata('Документы')).")
+            c_ref = self._ref_by_uuid(s_name, s_id) if "-" in s_id and len(s_id) in (32, 36) else None
+            if c_ref is None:
+                l_hit = self.c_connection.query_rows(
+                    f"SELECT TOP 2 Ссылка AS docRef FROM Документ.{s_name} WHERE Номер = &N ORDER BY Дата DESC", {"N": s_id}, 2)
+                if not l_hit:
+                    raise NotFoundError(f"Документ {s_name} '{s_id}' не знайдено.")
+                if len(l_hit) > 1:
+                    raise ValidationError(f"Номер '{s_id}' є в кількох документів {s_name}: вкажіть UUID.")
+                c_ref = self._ref_by_uuid(s_name, l_hit[0]["docRef"])
+            c_obj = c_ref.GetObject()
+            c_plan.s_uuid, c_plan.s_number = uuid_of(self.c_v8, c_ref), str(c_obj.Номер)
+            c_plan.d_fields = {"type": s_name, "number": c_plan.s_number, "date": to_simple(self.c_v8, c_obj.Дата), "was_posted": bool(c_obj.Проведен),
+                               "deletion_mark": bool(c_obj.ПометкаУдаления), "now_posted": True}
+            if bool(c_obj.ПометкаУдаления):
+                c_plan.l_errors.append("Документ позначено на видалення: його не проводять.")
+                return _fail(c_plan)
+            if bool(c_obj.Проведен):
+                c_plan.l_warnings.append("Документ уже проведений, нічого не змінено.")
+                c_plan.b_posted = True
+                return c_plan
+            if not b_dryRunIn:
+                self.c_connection.com_write(c_obj, f"документ {s_name} №{c_plan.s_number}", self.c_v8.DocumentWriteMode.Posting)
+            c_plan.b_posted = True
         return c_plan
 
     def create_realization(self, s_customerCodeIn: str = "", s_warehouseCodeIn: str = "", l_itemsIn: list = None,
