@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (stock without characteristic)
+- `move_stock_to_variety` moves stock «without characteristic»: `source_without_variety: true` takes the source card's stock that has no variety, and an item without `target_variety_uuid` but with `target_code` moves it to the target card's empty characteristic (the document row gets an empty characteristic). Not run on a real base.
+
 ## Unreleased (not duplicates)
 - `mark_not_duplicates` (items `{code_a, code_b, reason?, remove?}`) and `list_not_duplicates`: pairs of cards checked and found NOT to be duplicates (e.g. the same model of different brands). `merge_products` and `replace_product_in_documents` stop on them (`marked_not_duplicates`) unless `ignore_not_duplicate_mark=true`. The list is a JSON file (`Connection.catalog_not_duplicates_path`) or memory.
 

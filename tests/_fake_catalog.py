@@ -377,7 +377,7 @@ class FakeGateway:
         for r in rows:
             fv = r["from_variety"]["uuid"] if r["from_variety"] else ""
             self.stock_rows.append({"product": r["product"]["uuid"], "variety": fv, "wh": r["warehouse"]["uuid"], "qty": -sign * r["qty"]})
-            self.stock_rows.append({"product": r["to_product"]["uuid"], "variety": r["to_variety"]["uuid"], "wh": r["warehouse"]["uuid"], "qty": sign * r["qty"]})
+            self.stock_rows.append({"product": r["to_product"]["uuid"], "variety": (r["to_variety"] or {}).get("uuid", ""), "wh": r["warehouse"]["uuid"], "qty": sign * r["qty"]})
 
     def create_stock_document(self, doc_map, header, rows, post):
         self._fail("create_stock_document")
