@@ -463,3 +463,21 @@ class ComWriteReasonTestCase(unittest.TestCase):
         with self.assertRaises(OneCError) as cm:
             c.com_write(obj, "документ", c.c_v8.DocumentWriteMode.Posting)
         self.assertIn("Повідомлення 1С: Не заповнено «Валюта»", str(cm.exception))
+
+    def test_no_load_mode_retry_for_posting_and_first_error_kept(self):
+        c = make_conn(read_only=False)
+        c.b_write_load_fallback = True
+        c.c_v8.ПолучитьСообщенияПользователю = MagicMock(side_effect=[[], [SimpleNamespace(Текст="Причина 1С")]])
+        obj = MagicMock()
+        obj.Write.side_effect = Exception("відмова")
+        with self.assertRaises(OneCError) as cm:
+            c.com_write(obj, "документ", c.c_v8.DocumentWriteMode.Posting)
+        self.assertEqual(obj.Write.call_count, 1)         # no second attempt in load mode
+        self.assertIn("Причина 1С", str(cm.exception))
+        obj2 = MagicMock()
+        obj2.Write.side_effect = Exception("відмова")
+        c.c_v8.ПолучитьСообщенияПользователю = MagicMock(side_effect=[[], [SimpleNamespace(Текст="Причина 2")], []])
+        with self.assertRaises(OneCError) as cm:
+            c.com_write(obj2, "документ", c.c_v8.DocumentWriteMode.Write)   # a plain write may retry, but the first reason survives
+        self.assertEqual(obj2.Write.call_count, 2)
+        self.assertIn("Причина 2", str(cm.exception))
