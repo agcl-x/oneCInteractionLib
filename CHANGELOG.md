@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (price calculation method)
+- `set_prices` / `add_variety`: `СпособРасчетаЦены` of the price type is always copied into the rows (an error if it cannot be set).
+- `post_document` for «Установка цін номенклатури» fills an empty `СпособРасчетаЦены` of rows from the price type before posting (prices are not recalculated); dry_run reports the number of such rows (`price_rows_without_method`).
+
 ## Unreleased (no load-mode retry for posting)
 - `com_write`: the load-mode fallback (`ONEC_WRITE_LOAD_FALLBACK`) is used only for a plain write; posting/undo-posting is never retried in load mode (1C forbids it there and the retry hid the real error). The error of the FIRST attempt (with 1C's messages) is always the one reported; a failed fallback resets `ОбменДанными.Загрузка`.
 

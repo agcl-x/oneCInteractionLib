@@ -459,6 +459,24 @@ class DocumentsManager:
             self._save(c_plan, c_doc, False, "документ «Перемещение товаров»")
         return c_plan
 
+    def _price_rows_to_fill(self, c_objIn, b_fillIn: bool) -> int:
+        """УстановкаЦенНоменклатуры: rows whose СпособРасчетаЦены is empty while the price type has one (1C refuses to post them).
+        b_fillIn=True also fills them with the price type's value (the price itself is never recalculated). Returns the number of such rows."""
+        n_rows = 0
+        c_tab = c_objIn.Товары
+        l_rows = [c_tab.Получить(i) for i in range(c_tab.Количество())] if hasattr(c_tab, "Количество") else list(c_tab)
+        for c_row in l_rows:
+            c_type = c_row.ТипЦен
+            if c_type is None or c_type.IsEmpty() or str(c_row.СпособРасчетаЦены).strip():
+                continue
+            c_way = c_type.СпособРасчетаЦены
+            if not str(c_way).strip():
+                continue
+            n_rows += 1
+            if b_fillIn:
+                c_row.СпособРасчетаЦены = c_way
+        return n_rows
+
     # ---- posting any document ----------------------------------------------
     def post_document(self, s_docTypeIn: str, s_numberOrUuidIn: str, b_dryRunIn: bool = False, s_dateIn: str = "") -> structures.WriteResult:
         """Posts an existing document of ANY type of the configuration (by number or UUID). A deletion-marked document is refused, a posted one is
@@ -510,6 +528,11 @@ class DocumentsManager:
                 c_plan.l_warnings.append("Документ уже проведений, нічого не змінено.")
                 c_plan.b_posted = True
                 return c_plan
+            if s_name == "УстановкаЦенНоменклатуры":
+                n_fix = self._price_rows_to_fill(c_obj, not b_dryRunIn)
+                if n_fix:
+                    c_plan.d_fields["price_rows_without_method"] = n_fix
+                    c_plan.l_warnings.append(f"У {n_fix} рядках не було способу розрахунку ціни: " + ("додано зі виду цін (ціни не змінено)." if not b_dryRunIn else "буде додано зі виду цін (ціни не зміняться)."))
             if not b_dryRunIn:
                 self.c_connection.com_write(c_obj, f"документ {s_name} №{c_plan.s_number}", self.c_v8.DocumentWriteMode.Posting)
             c_plan.b_posted = True
