@@ -70,8 +70,20 @@ class PropertiesManager:
         # 3. Otherwise assume it's already a 1C COM Reference
         return c_productIn
 
-    def _resolve_property_ref(self, s_nameOrCodeIn: str, c_productRef):
-        """Resolves a property name or code to a 1C PlanOfCharacteristicTypes.СвойстваОбъектов reference."""
+    @staticmethod
+    def _is_characteristic_assignment(s_nameIn: str) -> bool:
+        return "характеристик" in (s_nameIn or "").lower()
+
+    def _is_characteristic(self, c_refIn) -> bool:
+        """True when the reference is a characteristic (variety) of a product: its properties have the assignment «Характеристики номенклатуры»."""
+        try:
+            return c_refIn is not None and str(c_refIn.Метаданные().Имя) == "ХарактеристикиНоменклатуры"
+        except Exception:
+            return False
+
+    def _resolve_property_ref(self, s_nameOrCodeIn: str, c_productRef, b_characteristicIn: bool = False):
+        """Resolves a property name or code to a 1C PlanOfCharacteristicTypes.СвойстваОбъектов reference.
+        b_characteristicIn=True: only a property assigned to the characteristics catalog («Характеристики номенклатуры»), never the card's twin of the same name."""
         if not self.c_v8 or not s_nameOrCodeIn:
             return None, False
 
@@ -105,6 +117,10 @@ class PropertiesManager:
                         "assignment_name": str(sel_p.AssignmentName)
                     })
 
+            if b_characteristicIn:
+                candidates = [c for c in candidates if self._is_characteristic_assignment(c["assignment_name"])]
+                candidates.sort(key=lambda c: c["is_deleted"])
+                return (candidates[0]["ref"], candidates[0]["is_deleted"]) if candidates else (None, False)
             if not candidates:
                 return None, False
 
@@ -211,27 +227,28 @@ class PropertiesManager:
                 l_out.append(tuple(getattr(c_sel, s) for s in l_colsIn))
         return l_out
 
-    def _all_properties(self) -> list:
-        """[(ref, name)] of all living properties."""
-        return [(c_r, str(s_n)) for c_r, s_n in self._rows(
-            "SELECT Свойства.Ссылка AS Ref, Свойства.Наименование AS Name FROM ПланВидовХарактеристик.СвойстваОбъектов AS Свойства "
-            "WHERE Свойства.ПометкаУдаления = ЛОЖЬ", {}, "Ref", "Name")]
+    def _all_properties(self, b_characteristicIn: bool = False) -> list:
+        """[(ref, name)] of all living properties (b_characteristicIn: only those assigned to characteristics)."""
+        l_rows = self._rows(
+            "SELECT Свойства.Ссылка AS Ref, Свойства.Наименование AS Name, ISNULL(Свойства.НазначениеСвойства.Наименование, \"\") AS AssignmentName "
+            "FROM ПланВидовХарактеристик.СвойстваОбъектов AS Свойства WHERE Свойства.ПометкаУдаления = ЛОЖЬ", {}, "Ref", "Name", "AssignmentName")
+        return [(c_r, str(s_n)) for c_r, s_n, s_a in l_rows if not b_characteristicIn or self._is_characteristic_assignment(str(s_a))]
 
-    def _find_property(self, s_nameIn: str, c_productRefIn, d_cacheIn: dict) -> dict:
+    def _find_property(self, s_nameIn: str, c_productRefIn, d_cacheIn: dict, b_characteristicIn: bool = False) -> dict:
         """Exact match first (as before), then by norm() among living properties.
         Returns {'ref', 'name', 'deleted', 'ambiguous', 'suggestions'}; ref None = not found."""
         d_out = {"ref": None, "name": s_nameIn, "deleted": False, "ambiguous": [], "suggestions": []}
-        c_ref, b_deleted = self._resolve_property_ref(s_nameIn, c_productRefIn)
+        c_ref, b_deleted = self._resolve_property_ref(s_nameIn, c_productRefIn, b_characteristicIn)
         if c_ref is not None and not c_ref.IsEmpty():
             d_out.update(ref=c_ref, deleted=b_deleted)
         else:
             if "props" not in d_cacheIn:
-                d_cacheIn["props"] = self._all_properties()
+                d_cacheIn["props"] = self._all_properties(b_characteristicIn)
             l_all = d_cacheIn["props"]
             l_hit = [(r, n) for r, n in l_all if norm(n) == norm(s_nameIn)]
             l_names = sorted({n for _, n in l_hit})
             if len(l_names) == 1:
-                c_ref, b_deleted = self._resolve_property_ref(l_names[0], c_productRefIn)
+                c_ref, b_deleted = self._resolve_property_ref(l_names[0], c_productRefIn, b_characteristicIn)
                 d_out.update(ref=c_ref or l_hit[0][0], name=l_names[0], deleted=bool(b_deleted))
             elif l_names:
                 d_out["ambiguous"] = l_names
@@ -297,10 +314,11 @@ class PropertiesManager:
                     return c_r, s_n, [], l_names
         return None, s_valueIn, closest(s_valueIn, l_names, 5), l_names
 
-    def _plan(self, l_propertiesIn: list, c_productRefIn, b_createIn: bool) -> dict:
+    def _plan(self, l_propertiesIn: list, c_productRefIn, b_createIn: bool, b_characteristicIn=None) -> dict:
         """Resolves every property/value WITHOUT writing anything. Returns {'items', 'errors', 'warnings', 'would_create'}.
         c_productRefIn may be None (product not created yet): only the assignment-based tie-break is lost."""
         d_cache, l_items, l_err, l_warn, l_new = {}, [], [], [], []
+        b_char = self._is_characteristic(c_productRefIn) if b_characteristicIn is None else bool(b_characteristicIn)
         for prop in l_propertiesIn:
             if hasattr(prop, "s_name") and hasattr(prop, "s_value"):
                 s_name, s_value = prop.s_name, prop.s_value
@@ -314,7 +332,7 @@ class PropertiesManager:
             if s_name.lower() == "код":
                 log_sys("Skipped: Property name/code is 'Код'. Cannot modify.", 1)
                 continue
-            d_p = self._find_property(s_name, c_productRefIn, d_cache)
+            d_p = self._find_property(s_name, c_productRefIn, d_cache, b_char)
             if d_p["deleted"]:
                 log_sys(f"Skipped: Property '{s_name}' is marked for deletion in 1C.", 1)
                 continue
