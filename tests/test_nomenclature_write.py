@@ -117,6 +117,23 @@ class PricesVarietyImageTestCase(unittest.TestCase):
         doc.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Write)  # not posted
         self.assertFalse(r.b_posted)
 
+    def test_set_prices_batch(self):
+        with self.assertRaises(ReadOnlyError):
+            make_conn().nomenclature.set_prices_batch([{"code": "1", "prices": {"Розничная": 1}}])
+        c = self.conn()
+        c.nomenclature._price_target = lambda plan, code, var: (MagicMock(), None) if code != "bad" else (plan.l_errors.append("нема") or None, None)
+        rows = c.nomenclature.set_prices_batch([{"code": "1", "prices": {"Розничная": 340, "Закупочная": 205.43}}, {"code": "bad", "prices": {"Розничная": 1}}, {"prices": {}}],
+                                              b_dryRunIn=True)
+        self.assertEqual([r["status"] for r in rows], ["dry_run", "error", "error"])
+        self.assertEqual(rows[0]["prices"], {"Розничная": 340.0, "Закупочная": 205.43})
+        c.c_v8.Documents.УстановкаЦенНоменклатуры.CreateDocument.assert_not_called()
+        rows = c.nomenclature.set_prices_batch([{"code": "1", "prices": {"Розничная": 340}}])
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertTrue(rows[0]["posted"])
+        c.c_v8.Documents.УстановкаЦенНоменклатуры.CreateDocument.return_value.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Posting)
+        with self.assertRaises(ValidationError):
+            c.nomenclature.set_prices_batch([])
+
     def test_add_variety(self):
         with self.assertRaises(ReadOnlyError):
             make_conn().nomenclature.add_variety("A", [Characteristic("Розмір", "42")])
