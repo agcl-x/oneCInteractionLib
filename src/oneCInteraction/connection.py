@@ -18,6 +18,7 @@ from .analytics import AnalyticsManager
 from .documents import DocumentsManager
 from .catalog_edit import CatalogEditManager
 from .catalog_journal import Journal
+from .catalog_notdup import NotDuplicates
 
 
 def mask_connection_string(s_conn: str) -> str:
@@ -178,6 +179,7 @@ class Connection:
         # where the journal lives (None = memory only), seconds a batch may run before the rest is returned as 'not_processed'.
         self.catalog_forbidden_codes = ("00000004525", "00000004661")
         self.catalog_journal_path = None
+        self.catalog_not_duplicates_path = None     # JSON file with checked pairs that are not duplicates (None = memory only)
         self.catalog_time_budget = None
         self.catalog_protected_targets = ("00000004525",)     # forbidden groups that cards may be moved INTO with allow_protected_target=true
         self.catalog_property_assignments = {}      # {'card': 'assignment name', 'variety': '...'} for create_property
@@ -199,6 +201,7 @@ class Connection:
         self.catalog_image_allow_http = False
         self.catalog_image_storage = "picture"      # what is put into Хранилище: "picture" (Картинка, as the 1C card form expects) or "binary" (ДвоичныеДанные)
         self._catalog_journal = None
+        self._catalog_notdup = None
 
         # Managers (Composition)
         self.nomenclature = NomenclatureManager(self)
@@ -254,6 +257,12 @@ class Connection:
             read_only=read_only,
             legacy_errors=legacy_errors
         )
+
+    @property
+    def catalog_not_duplicates(self) -> NotDuplicates:
+        if self._catalog_notdup is None or self._catalog_notdup.s_path != (self.catalog_not_duplicates_path or None):
+            self._catalog_notdup = NotDuplicates(self.catalog_not_duplicates_path)
+        return self._catalog_notdup
 
     @property
     def catalog_journal(self) -> Journal:

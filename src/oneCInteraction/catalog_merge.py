@@ -130,6 +130,8 @@ class CatalogMergeMixin:
             d_row = {"source": _view(d_s), "target": _view(d_t)}
             if d_s["uuid"] == d_t["uuid"] or d_s.get("is_group") or d_t.get("is_group"):
                 raise ValidationError("Потрібні дві різні картки (не групи).")
+            if self.conn.catalog_not_duplicates.has(d_s["code"], d_t["code"]) and not d.get("ignore_not_duplicate_mark"):
+                return _Plan.refuse("error", "marked_not_duplicates", "Пару позначено як «не дублі»: обʼєднувати не можна (ignore_not_duplicate_mark=true знімає зупинку).", **d_row)
             if c_ctx.in_forbidden(d_s) or c_ctx.in_forbidden(d_t):
                 return _Plan.refuse("forbidden", "forbidden_group", "Одна з карток лежить у забороненій групі.", **d_row)
             if d_s["deleted"] or d_t["deleted"]:
@@ -275,6 +277,54 @@ class CatalogMergeMixin:
             l_ch.append(self._check(l_chk))
             return _Plan("ok", d_rowIn=d_row, l_changesIn=l_ch)
         return self._run("move_stock_to_variety", l_itemsIn, b_dryRunIn, plan, prepare)
+
+    # ---- pairs that are not duplicates -------------------------------------------
+    def mark_not_duplicates(self, l_itemsIn: list, b_dryRunIn: bool = True) -> dict:
+        """items: [{code_a, code_b, reason?, remove?: bool}]: cards that were checked and are NOT duplicates (e.g. the same model of different brands).
+        merge_products and replace_product_in_documents refuse such pairs; remove=true takes the mark off. Writes only the local list, never the base."""
+        if not isinstance(l_itemsIn, (list, tuple)) or not l_itemsIn or len(l_itemsIn) > 200:
+            raise ValidationError("items має бути непорожнім списком до 200 елементів.")
+        c_store, l_rows = self.conn.catalog_not_duplicates, []
+        self.conn.guard_write(b_dryRunIn)
+        with self.conn.lock:
+            self.conn.require_connection()
+            l_codes = sorted({_s(d.get(k)) for d in l_itemsIn if isinstance(d, dict) for k in ("code_a", "code_b") if _s(d.get(k))})
+            d_cards = self.gw.nodes_by_codes("nomenclature", l_codes)
+            for i, d in enumerate(l_itemsIn, 1):
+                d_r = {"index": i}
+                try:
+                    if not isinstance(d, dict):
+                        raise ValidationError("Елемент має бути обʼєктом.")
+                    l_ab = []
+                    for k in ("code_a", "code_b"):
+                        s_c = _s(d.get(k))
+                        l_hit = [n for n in d_cards.get(s_c, []) if not n.get("is_group")]
+                        if len(l_hit) != 1:
+                            raise NotFoundError(f"Картку з кодом '{s_c}' не знайдено." if not l_hit else f"Код '{s_c}' неоднозначний.")
+                        l_ab.append(l_hit[0])
+                    if l_ab[0]["code"] == l_ab[1]["code"]:
+                        raise ValidationError("Потрібні дві різні картки.")
+                    b_rm = bool(d.get("remove"))
+                    d_r.update(a=_view(l_ab[0]), b=_view(l_ab[1]), remove=b_rm)
+                    b_has = c_store.has(l_ab[0]["code"], l_ab[1]["code"])
+                    if b_has == (not b_rm):
+                        d_r["status"] = "unchanged"
+                        d_r["reason"] = "Пару вже позначено." if b_has else "Пари немає в списку."
+                    elif b_dryRunIn:
+                        d_r["status"] = "would_change"
+                    else:
+                        c_store.remove(l_ab[0]["code"], l_ab[1]["code"]) if b_rm else c_store.add(l_ab[0]["code"], l_ab[1]["code"], _s(d.get("reason")))
+                        d_r["status"] = "changed"
+                except (ValidationError, NotFoundError) as e:
+                    d_r.update(status="error", reason=str(e), reason_code="invalid" if isinstance(e, ValidationError) else "not_found")
+                l_rows.append(d_r)
+        d_sum = {}
+        for r in l_rows:
+            d_sum[r["status"]] = d_sum.get(r["status"], 0) + 1
+        return {"tool": "mark_not_duplicates", "dry_run": b_dryRunIn, "summary": d_sum, "results": l_rows}
+
+    def list_not_duplicates(self) -> dict:
+        return {"pairs": self.conn.catalog_not_duplicates.entries()}
 
     # ---- application of the part 2 change kinds (called from CatalogEditManager) ------------
     def _apply_merge(self, d_chIn: dict):

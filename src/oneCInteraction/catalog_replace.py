@@ -38,6 +38,8 @@ class CatalogReplaceMixin:
             d_row = {"source": _view(d_s), "target": _view(d_t)}
             if d_s["uuid"] == d_t["uuid"] or d_s.get("is_group") or d_t.get("is_group"):
                 raise ValidationError("Потрібні дві різні картки (не групи).")
+            if self.conn.catalog_not_duplicates.has(d_s["code"], d_t["code"]) and not d.get("ignore_not_duplicate_mark"):
+                return _Plan.refuse("error", "marked_not_duplicates", "Пару позначено як «не дублі»: заміну зупинено (ignore_not_duplicate_mark=true знімає зупинку).", **d_row)
             if c_ctx.in_forbidden(d_s) or c_ctx.in_forbidden(d_t):
                 return _Plan.refuse("forbidden", "forbidden_group", "Одна з карток лежить у забороненій групі.", **d_row)
             if d_t["deleted"]:
