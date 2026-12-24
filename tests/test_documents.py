@@ -487,19 +487,23 @@ class PricePostFillTestCase(unittest.TestCase):
     def test_post_fills_empty_calc_method_without_touching_prices(self):
         c = conn(read_only=False)
         way = "По процентной наценке на базовый тип"
-        def row(t_way, row_way):
-            t = MagicMock(); t.IsEmpty.return_value = False; t.СпособРасчетаЦены = t_way
-            return SimpleNamespace(ТипЦен=t, СпособРасчетаЦены=row_way, Цена=340.0)
-        rows = [row("", ""), row(way, ""), row(way, way)]
-        obj = SimpleNamespace(Номер="916", Дата="2026-12-24", Проведен=False, ПометкаУдаления=False, Write=MagicMock(), Товары=rows)
+
+        def row(t_way):
+            return SimpleNamespace(ТипЦен=SimpleNamespace(СпособРасчетаЦены=t_way), СпособРасчетаЦены="<пуста ссылка>", Цена=340.0)
+        rows = [row(""), row(way), row(way)]
+        tab = SimpleNamespace(Получить=lambda i: rows[i], Количество=lambda: len(rows))
+        obj = SimpleNamespace(Номер="916", Дата="2026-12-24", Проведен=False, ПометкаУдаления=False, Write=MagicMock(), Товары=tab, Ссылка="ref")
         ref = MagicMock(); ref.GetObject.return_value = obj
         c.documents._ref_by_uuid = lambda n, u: ref
+        # presentation of an empty enumeration is "" although str() of the COM value is not; row 3 already has a method
+        c.documents.c_connection.query_rows = lambda t, p=None, n=0: [
+            {"RowNo": 1, "RowWay": "", "TypeWay": ""}, {"RowNo": 2, "RowWay": "", "TypeWay": way}, {"RowNo": 3, "RowWay": way, "TypeWay": way}]
         r = c.documents.post_document("УстановкаЦенНоменклатуры", "11111111-1111-1111-1111-111111111111", b_dryRunIn=True)
         self.assertEqual(r.d_fields["price_rows_without_method"], 1)
-        self.assertEqual(rows[1].СпособРасчетаЦены, "")          # a dry run changes nothing
+        self.assertEqual(rows[1].СпособРасчетаЦены, "<пуста ссылка>")      # a dry run changes nothing
         obj.Write.assert_not_called()
-        r = c.documents.post_document("УстановкаЦенНоменклатуры", "11111111-1111-1111-1111-111111111111")
+        c.documents.post_document("УстановкаЦенНоменклатуры", "11111111-1111-1111-1111-111111111111")
         self.assertEqual(rows[1].СпособРасчетаЦены, way)
-        self.assertEqual(rows[0].СпособРасчетаЦены, "")          # a type without a method stays empty
+        self.assertEqual(rows[0].СпособРасчетаЦены, "<пуста ссылка>")      # a type without a method stays untouched
         self.assertEqual(rows[1].Цена, 340.0)
         obj.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Posting)

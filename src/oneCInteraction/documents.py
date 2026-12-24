@@ -461,21 +461,18 @@ class DocumentsManager:
 
     def _price_rows_to_fill(self, c_objIn, b_fillIn: bool) -> int:
         """УстановкаЦенНоменклатуры: rows whose СпособРасчетаЦены is empty while the price type has one (1C refuses to post them).
-        b_fillIn=True also fills them with the price type's value (the price itself is never recalculated). Returns the number of such rows."""
-        n_rows = 0
-        c_tab = c_objIn.Товары
-        l_rows = [c_tab.Получить(i) for i in range(c_tab.Количество())] if hasattr(c_tab, "Количество") else list(c_tab)
-        for c_row in l_rows:
-            c_type = c_row.ТипЦен
-            if c_type is None or c_type.IsEmpty() or str(c_row.СпособРасчетаЦены).strip():
-                continue
-            c_way = c_type.СпособРасчетаЦены
-            if not str(c_way).strip():
-                continue
-            n_rows += 1
-            if b_fillIn:
-                c_row.СпособРасчетаЦены = c_way
-        return n_rows
+        Emptiness is judged by the presentation in a query (a COM enumeration value has no reliable 'is empty' test). b_fillIn=True fills such
+        rows with the price type's value (the price itself is never recalculated). Returns the number of such rows."""
+        l_rows = self.c_connection.query_rows(
+            "SELECT Т.НомерСтроки AS RowNo, ПРЕДСТАВЛЕНИЕССЫЛКИ(Т.СпособРасчетаЦены) AS RowWay, ПРЕДСТАВЛЕНИЕССЫЛКИ(Т.ТипЦен.СпособРасчетаЦены) AS TypeWay "
+            "FROM Документ.УстановкаЦенНоменклатуры.Товары AS Т WHERE Т.Ссылка = &R ORDER BY Т.НомерСтроки", {"R": c_objIn.Ссылка}, 5000)
+        l_todo = [int(r["RowNo"]) for r in l_rows if not str(r["RowWay"] or "").strip() and str(r["TypeWay"] or "").strip()]
+        if b_fillIn:
+            c_tab = c_objIn.Товары
+            for n_no in l_todo:
+                c_row = c_tab.Получить(n_no - 1)
+                c_row.СпособРасчетаЦены = c_row.ТипЦен.СпособРасчетаЦены
+        return len(l_todo)
 
     # ---- posting any document ----------------------------------------------
     def post_document(self, s_docTypeIn: str, s_numberOrUuidIn: str, b_dryRunIn: bool = False, s_dateIn: str = "") -> structures.WriteResult:
