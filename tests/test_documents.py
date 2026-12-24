@@ -344,3 +344,94 @@ class WriteLoadFallbackTestCase(unittest.TestCase):
         o = self._Obj()
         self._conn(True).com_write(o, "товар")
         self.assertEqual(o.calls, 2)
+
+
+class TransferTestCase(unittest.TestCase):
+    ITEMS = [{"code": "00000013565", "characteristic": "", "quantity": 2}]
+
+    def _conn(self, n_stock, **kw):
+        c = conn([{"Qty": n_stock}], **kw)
+        # two different warehouses
+        refs = {"A": mref("A"), "B": mref("B")}
+        refs["A"].UUID.return_value, refs["B"].UUID.return_value = "a" * 8 + "-0000-0000-0000-000000000000", "b" * 8 + "-0000-0000-0000-000000000000"
+        c.c_v8.Catalogs.Склады.FindByCode.side_effect = lambda s: refs[s]
+        return c
+
+    def test_read_only_before_any_call(self):
+        c = make_conn()
+        with self.assertRaises(ReadOnlyError):
+            c.documents.create_transfer("A", "B", self.ITEMS)
+        with self.assertRaises(ReadOnlyError):
+            c.documents.post_document("ПеремещениеТоваров", "1")
+        self.assertEqual(c.c_v8.l_queries, [])
+
+    def test_dry_run_checks_stock_as_error(self):
+        c = self._conn(1.0)
+        r = c.documents.create_transfer("A", "B", self.ITEMS, b_dryRunIn=True)
+        self.assertFalse(r.b_ok)
+        self.assertIn("на складі-відправнику", r.l_errors[0])
+        c.c_v8.Documents.ПеремещениеТоваров.CreateDocument.assert_not_called()
+
+    def test_dry_run_ok_writes_nothing(self):
+        c = self._conn(5.0)
+        r = c.documents.create_transfer("A", "B", self.ITEMS, b_dryRunIn=True)
+        self.assertTrue(r.b_ok, r.l_errors)
+        self.assertEqual(r.d_fields["total_quantity"], 2.0)
+        self.assertEqual(r.d_fields["items"][0]["stock_on_sender"], 5.0)
+        c.c_v8.Documents.ПеремещениеТоваров.CreateDocument.assert_not_called()
+
+    def test_same_warehouse_is_error(self):
+        c = self._conn(5.0)
+        r = c.documents.create_transfer("A", "A", self.ITEMS, b_dryRunIn=True)
+        self.assertIn("однакові", " ".join(r.l_errors))
+
+    def test_real_run_saves_unposted(self):
+        c = self._conn(5.0, read_only=False)
+        r = c.documents.create_transfer("A", "B", self.ITEMS, s_commentIn="тест")
+        doc = c.c_v8.Documents.ПеремещениеТоваров.CreateDocument.return_value
+        doc.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Write)
+        self.assertEqual(doc.Комментарий, "тест")
+        self.assertEqual(doc.Товары.Add.call_count, 1)
+        self.assertFalse(r.b_posted)
+
+    def test_real_run_with_not_enough_stock_raises(self):
+        c = self._conn(1.0, read_only=False)
+        with self.assertRaises(ValidationError):
+            c.documents.create_transfer("A", "B", self.ITEMS)
+
+
+class PostDocumentTestCase(unittest.TestCase):
+    def _conn(self, b_posted=False, b_mark=False):
+        c = conn(read_only=False)
+        obj = c.documents._ref_by_uuid  # keep reference to silence linters
+        ref = MagicMock()
+        ref.GetObject.return_value = SimpleNamespace(Номер="5", Дата="2026-12-24", Проведен=b_posted, ПометкаУдаления=b_mark, Write=MagicMock())
+        c.documents._ref_by_uuid = lambda n, u: ref
+        return c, ref.GetObject.return_value
+
+    def test_posts_document_of_any_type(self):
+        c, obj = self._conn()
+        r = c.documents.post_document("ПеремещениеТоваров", "11111111-1111-1111-1111-111111111111")
+        obj.Write.assert_called_once_with(c.c_v8.DocumentWriteMode.Posting)
+        self.assertTrue(r.b_posted)
+
+    def test_dry_run_does_not_post(self):
+        c, obj = self._conn()
+        r = c.documents.post_document("ПеремещениеТоваров", "11111111-1111-1111-1111-111111111111", b_dryRunIn=True)
+        obj.Write.assert_not_called()
+        self.assertTrue(r.b_dry_run)
+
+    def test_already_posted_and_marked(self):
+        c, obj = self._conn(b_posted=True)
+        r = c.documents.post_document("ПеремещениеТоваров", "11111111-1111-1111-1111-111111111111")
+        obj.Write.assert_not_called()
+        self.assertTrue(r.l_warnings)
+        c2, obj2 = self._conn(b_mark=True)
+        with self.assertRaises(ValidationError):
+            c2.documents.post_document("ПеремещениеТоваров", "11111111-1111-1111-1111-111111111111")
+        obj2.Write.assert_not_called()
+
+    def test_bad_type_name(self):
+        c, _ = self._conn()
+        with self.assertRaises(ValidationError):
+            c.documents.post_document("Документ.X; DROP", "1")
